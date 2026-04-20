@@ -506,8 +506,8 @@ def parse_structured_text(path: str) -> dict:
     ts_indices = timeshifts.clone()
     ts_indices[ts_indices == TIMESHIFT_MASK_IDX] = 0
     ts_ms = _BINS_MS[ts_indices]                                    # (N,) float
-    cum   = torch.cumsum(ts_ms, dim=0)                              # end-of-step
-    elapsed_per_note  = torch.cat([torch.zeros(1, dtype=ts_ms.dtype), cum[:-1]])
+    cumulated_time   = torch.cumsum(ts_ms, dim=0)                   # end-of-step
+    elapsed_per_note  = torch.cat([torch.zeros(1, dtype=ts_ms.dtype), cumulated_time[:-1]])
     elapsed_per_token = elapsed_per_note.repeat_interleave(4)
 
     return {
@@ -531,17 +531,6 @@ def parse_structured_text(path: str) -> dict:
 
 
 class StructuredTextDataset(Dataset):
-    """Wraps a folder of Structured MIDI Encoding ``.txt`` files as a
-    ``torch.utils.data.Dataset``. Each item is the dict returned by
-    ``parse_structured_text``.
-
-    For training you typically wrap this in a DataLoader with a collate
-    function that stacks per-note or per-token fields into batches, and
-    applies per-attribute masking as a corruption augmentation — e.g.
-    randomly replacing ``pitches[i]`` with ``PITCH_MASK_IDX`` for some
-    fraction of notes. No ``is_special`` manipulation is needed for
-    masking; it's purely an attribute-value change.
-    """
 
     def __init__(self, folder: str, pattern: str = "*.txt"):
         self.paths = sorted(glob.glob(os.path.join(folder, pattern)))
