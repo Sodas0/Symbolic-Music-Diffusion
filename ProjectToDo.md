@@ -2,8 +2,8 @@
 - Add text-data corruption methods
 	- masking
 	- perturbations
-- Create model
-	- Adapt from Simple and Effective Masked Diffusion Language Models paper
+- ~~Create model~~
+	- ~~Adapt from Simple and Effective Masked Diffusion Language Models paper~~
 - Create dataloader
 - Create training script
 - Create testing script
