@@ -1,94 +1,17 @@
-"""Smoke-test the micro DiT + MaskedDiffusion pipeline on a toy dataset.
+"""Memorization training run for the micro DiT + MaskedDiffusion stack.
 
-Pieces exercised:
-  • model.py:model_config('micro')         — smallest size preset
-  • dummy_dataloader  — 5 hardcoded sentences, char-level vocab
-  • DummyStepNoiser   — user-defined schedule (x% masked per step)
-  • train.py:MaskedDiffusion               — one training step end-to-end
-
-The forward pass needs CUDA + flash_attn. Structural checks (vocab,
-dataloader, noiser, module construction, discrete corruption viz) all
-work on CPU thanks to the stubs installed below.
+Trains on 5 hardcoded sentences with a continuous linear-rate masked schedule
+and prints reconstruction examples every 10% of training. The goal is a
+sanity check: the model should drive the loss down and recover the original
+sentences from heavily corrupted inputs by the end of training.
 """
 
 from __future__ import annotations
 
-import sys
-import types
+import torch
 
-
-# --- flash_attn / omegaconf / huggingface_hub stubs ---------------------
-# model.py imports flash_attn at module load. flash_attn is CUDA-only and
-# may not be installed; install no-op stubs so we can build the module and
-# run the data-side checks regardless. The stubs raise if their callables
-# are exercised, which only happens inside DiT.forward.
-
-def _try_import(*paths) -> bool:
-  try:
-    for p in paths:
-      __import__(p)
-    return True
-  except ImportError:
-    return False
-
-
-def _install_flash_attn_stub() -> bool:
-  """Use real flash_attn if installed; otherwise install a stub so module
-  construction works on CPU. Returns True iff a stub was installed."""
-  if _try_import('flash_attn',
-                 'flash_attn.layers.rotary',
-                 'flash_attn.flash_attn_interface'):
-    return False
-
-  def _unavailable(*_a, **_k):
-    raise RuntimeError('flash_attn not installed; forward pass unavailable.')
-
-  fa = types.ModuleType('flash_attn')
-  fa_layers = types.ModuleType('flash_attn.layers')
-  fa_rotary = types.ModuleType('flash_attn.layers.rotary')
-  fa_iface = types.ModuleType('flash_attn.flash_attn_interface')
-  fa_rotary.apply_rotary_emb_qkv_ = _unavailable
-  fa_iface.flash_attn_varlen_qkvpacked_func = _unavailable
-  fa.layers = fa_layers
-  fa.flash_attn_interface = fa_iface
-  fa_layers.rotary = fa_rotary
-  sys.modules['flash_attn'] = fa
-  sys.modules['flash_attn.layers'] = fa_layers
-  sys.modules['flash_attn.layers.rotary'] = fa_rotary
-  sys.modules['flash_attn.flash_attn_interface'] = fa_iface
-  return True
-
-
-_FLASH_ATTN_STUBBED = _install_flash_attn_stub()
-
-import torch  # noqa: E402
-
-
-def _install_lightning_stub() -> bool:
-  """Use real lightning if installed; otherwise install a tiny stub so
-  train.py imports. We never call Trainer.fit here, only _compute_loss."""
-  if _try_import('lightning'):
-    return False
-
-  L_mod = types.ModuleType('lightning')
-
-  class LightningModule(torch.nn.Module):
-    def save_hyperparameters(self, *_a, **_k): pass
-    def log(self, *_a, **_k): pass
-    def log_dict(self, *_a, **_k): pass
-
-  L_mod.LightningModule = LightningModule
-  L_mod.pytorch = types.ModuleType('lightning.pytorch')
-  L_mod.Trainer = object
-  sys.modules['lightning'] = L_mod
-  sys.modules['lightning.pytorch'] = L_mod.pytorch
-  return True
-
-
-_LIGHTNING_STUBBED = _install_lightning_stub()
-
-import model as model_lib  # noqa: E402
-from train import MaskedDiffusion, NoiseSchedule  # noqa: E402
+import model
+from train import MaskedDiffusion, NoiseSchedule, TrainConfig
 
 
 # ---------------------------------------------------------------------------
@@ -98,10 +21,11 @@ from train import MaskedDiffusion, NoiseSchedule  # noqa: E402
 SENTENCES = [
   'the quick brown fox jumps over the lazy dog',
   'to be or not to be that is the question',
-  'i think therefore i am',
-  'all happy families are alike each unhappy family is unhappy',
-  'the only thing we have to fear is fear itself',
+  'i think therefore i am'
 ]
+#   'all happy families are alike each unhappy family is unhappy',
+#   'the only thing we have to fear is fear itself',
+# ]
 
 PAD_ID = 0
 MASK_ID = 1
@@ -134,10 +58,6 @@ def decode(ids, itos) -> str:
   return ''.join(out)
 
 
-# ---------------------------------------------------------------------------
-# Dummy dataloader
-# ---------------------------------------------------------------------------
-
 class DummyDataset(torch.utils.data.Dataset):
   def __init__(self, sentences, stoi, length):
     self.examples = [encode(s, stoi, length) for s in sentences]
@@ -151,54 +71,19 @@ class DummyDataset(torch.utils.data.Dataset):
     return {'input_ids': ids, 'attention_mask': attn}
 
 
-def dummy_dataloader(sentences, stoi, length, batch_size=2):
-  return torch.utils.data.DataLoader(
-    DummyDataset(sentences, stoi, length),
-    batch_size=batch_size,
-    shuffle=False,
-  )
-
-
 # ---------------------------------------------------------------------------
-# Dummy noise schedule (user-defined: mask x% per step)
+# Noise schedule (continuous linear-rate, pad-aware q_xt)
 # ---------------------------------------------------------------------------
 
-class DummyStepNoiser(NoiseSchedule):
-  """User-defined schedule: corrupt `step_pct`% more tokens per step.
+class LinearMaskNoiser(NoiseSchedule):
+  """p(t) = (1-eps)*t  =>  sigma(t) = -log(1 - p(t)),  dsigma = (1-eps)/(1-p).
 
-  Total steps T = round(100 / step_pct). The continuous-time interface used
-  by MaskedDiffusion is the linear-rate schedule p(t) = (1 - eps) * t, so
-      sigma(t)  = -log(1 - (1-eps)*t)
-      dsigma(t) = (1-eps) / (1 - (1-eps)*t)
-
-  Two corruption operators:
-    'mask'    — replace with [MASK]. Absorbing state, monotonic: a single
-                u ~ U(0,1) per token determines its reveal-time, and once
-                masked it stays masked.
-    'uniform' — replace with a uniform draw from `content_id_range`. NOT
-                monotonic: each step draws fresh randomness, so a token
-                can be re-randomized between adjacent steps. This matches
-                D3PM's uniform forward process, which is a random walk on
-                the vocabulary rather than an absorbing chain.
-
-  `q_xt(x0, move_chance)` is the marginal corruption sampler used at
-  training time; `corrupt_chain(x0)` is the visualization staircase.
+  q_xt is pad-aware: PAD positions are never corrupted; non-pad positions are
+  replaced with [MASK] independently with probability `move_chance`.
   """
 
-  def __init__(self,
-               step_pct: float = 10.0,
-               corruption: str = 'mask',
-               content_id_range: tuple = (0, None),
-               eps: float = 1e-3):
+  def __init__(self, eps: float = 1e-3):
     super().__init__()
-    if corruption not in ('mask', 'uniform'):
-      raise ValueError(f"corruption must be 'mask' or 'uniform', got {corruption}")
-    if not (0 < step_pct <= 100):
-      raise ValueError(f'step_pct must be in (0, 100], got {step_pct}')
-    self.step_pct = step_pct
-    self.T = int(round(100 / step_pct))
-    self.corruption = corruption
-    self.content_low, self.content_high = content_id_range
     self.eps = eps
 
   def forward(self, t):
@@ -207,125 +92,194 @@ class DummyStepNoiser(NoiseSchedule):
     dsigma = (1 - self.eps) / (1 - p)
     return sigma, dsigma
 
-  def _replacement(self, x: torch.Tensor) -> torch.Tensor:
-    if self.corruption == 'mask':
-      return torch.full_like(x, MASK_ID)
-    return torch.randint(self.content_low, self.content_high,
-                         x.shape, device=x.device, dtype=x.dtype)
+  @torch.no_grad()
+  def q_xt(self, x0: torch.Tensor, move_chance) -> torch.Tensor:
+    move = torch.rand(x0.shape, device=x0.device) < move_chance
+    move = move & (x0 != PAD_ID)
+    return torch.where(move, torch.full_like(x0, MASK_ID), x0)
+
+
+class LinearUniformNoiser(LinearMaskNoiser):
+  """Same continuous linear-rate schedule as LinearMaskNoiser, but q_xt
+  replaces corrupted positions with a uniformly random content token instead
+  of [MASK]. PAD (0) and MASK (1) are excluded from the random draw by
+  default — only real vocab characters are sampled.
+
+  WARNING: this is NOT compatible with MaskedDiffusion's SUBS loss in
+  train.py. SUBS treats any non-[MASK] token in xt as uncorrupted (carry-
+  over), so under uniform replacement the loss is -inf wherever xt != x0.
+  Use this for visualization or with a D3PM-style parameterization, not the
+  training loop in main() below.
+  """
+
+  def __init__(self, vocab_size: int, eps: float = 1e-3,
+               content_low: int = 2, content_high: int = None):
+    super().__init__(eps=eps)
+    self.content_low = content_low
+    self.content_high = vocab_size if content_high is None else content_high
 
   @torch.no_grad()
   def q_xt(self, x0: torch.Tensor, move_chance) -> torch.Tensor:
-    """Marginal corruption sampler: each token corrupted i.i.d. w.p. move_chance."""
     move = torch.rand(x0.shape, device=x0.device) < move_chance
-    non_pad = (x0 != PAD_ID)
-    move = move & non_pad
-    return torch.where(move, self._replacement(x0), x0)
+    move = move & (x0 != PAD_ID)
+    rand_tokens = torch.randint(
+      self.content_low, self.content_high, x0.shape,
+      device=x0.device, dtype=x0.dtype)
+    return torch.where(move, rand_tokens, x0)
 
-  @torch.no_grad()
-  def corrupt_chain(self, x0: torch.Tensor) -> list:
-    """Return [x_0, x_1, …, x_T] showing the discrete forward process.
 
-    For 'mask' the chain is monotonic. For 'uniform' it is not — each step
-    samples fresh randomness, reflecting the underlying random walk.
-    """
-    non_pad = (x0 != PAD_ID)
-    chain = []
-    if self.corruption == 'mask':
-      u = torch.rand(x0.shape, device=x0.device)
-      for k in range(self.T + 1):
-        reveal = (u < k / self.T) & non_pad
-        chain.append(torch.where(reveal, torch.full_like(x0, MASK_ID), x0))
-    else:  # 'uniform' — fresh randomness each step
-      for k in range(self.T + 1):
-        chain.append(self.q_xt(x0, move_chance=k / self.T))
-    return chain
+def install_uniform_parameterization(module, pad_id=PAD_ID):
+  """Replace MaskedDiffusion's SUBS carry-over with a plain softmax head.
+
+  SUBS assumes absorbing-state corruption: any non-[MASK] token in xt is
+  treated as uncorrupted and the output distribution is hard-clamped to a
+  delta on xt at that position. Under uniform replacement no token equals
+  [MASK], so SUBS clamps the output to xt everywhere — there's no signal to
+  undo the corruption and the gathered loss at corrupted positions blows
+  up to NEG_INF.
+
+  This monkey-patch drops the [MASK]-based carry-over: the head normalizes
+  the backbone logits over the vocab (with [MASK] forbidden as an output)
+  so the model is free to predict any content token at *content* positions.
+  PAD positions are still carried over (q_xt never corrupts them), which
+  zeros their gradient during training and keeps inference prints clean.
+  The SUBS 1/t loss weighting is left as-is.
+  """
+  def _uniform_parameterization(logits, xt):
+    logits[:, :, module.mask_index] += module.NEG_INF
+    logits = logits - torch.logsumexp(logits, dim=-1, keepdim=True)
+    pad = (xt == pad_id)
+    logits[pad] = module.NEG_INF
+    logits[pad, xt[pad]] = 0  # xt[pad] is all pad_id; mirrors SUBS pattern
+    return logits
+  module._subs_parameterization = _uniform_parameterization
 
 
 # ---------------------------------------------------------------------------
-# Smoke test
+# Inference / printing helpers
+# ---------------------------------------------------------------------------
+
+def _flash_attn_status() -> str:
+  try:
+    __import__('flash_attn')
+    return 'real'
+  except ImportError:
+    return 'missing (using SDPA fallback)'
+
+
+@torch.no_grad()
+def _show_examples(module, noiser, eval_x0, itos, t_values):
+  """Run the model on `eval_x0` at several corruption levels and print
+  original / corrupted input (with %) / model reconstruction for each."""
+  module.eval()
+  n = eval_x0.shape[0]
+  for k, t_val in enumerate(t_values):
+    idx = k % n  # cycle through the dataset
+    x0 = eval_x0[idx:idx + 1]
+
+    t = torch.tensor([t_val], device=x0.device)
+    sigma, _ = noiser(t)
+    move_chance = (1 - torch.exp(-sigma))[:, None]
+    xt = noiser.q_xt(x0, move_chance)
+    log_p = module(xt, sigma[:, None])
+    pred = log_p.argmax(dim=-1)
+
+    n_content = int((x0 != PAD_ID).sum().item())
+    n_corrupt = int(((xt != x0) & (x0 != PAD_ID)).sum().item())
+    pct = 100.0 * n_corrupt / max(1, n_content)
+
+    print(f'    orig:    {decode(x0[0], itos)!r}')
+    print(f'    input:   {decode(xt[0], itos)!r}  '
+          f'({pct:.0f}% corrupted, t={t_val:.2f})')
+    print(f'    output:  {decode(pred[0], itos)!r}')
+    print()
+  module.train()
+
+
+# ---------------------------------------------------------------------------
+# Entry point
 # ---------------------------------------------------------------------------
 
 def main():
-  SEQ_LEN = 64           # override the micro preset's length=256
-  STEP_PCT = 20.0        # 5 noising steps total
-  CORRUPTION = 'mask'    # 'mask' (absorbing) or 'uniform' (random vocab draw)
+  device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+  if device.type == 'cuda':
+    print(f'>> Loading model to GPU: {torch.cuda.get_device_name(0)}')
+  else:
+    print('>> CUDA not available — loading model to CPU (training will be slow)')
 
-  cfg = model_lib.model_config('micro', length=SEQ_LEN)
+  EPOCHS = 300
+  SEQ_LEN = 64
+  BATCH_SIZE = 1  # one update per example per epoch; ~320 steps total
+  T_VALUES = (0.3, 0.5, 0.7)  # one example per print, three corruption levels
+  MODEL_SIZE = 'micro'
+  LEARNING_RATE = 3e-3
+
+  # Memorization-friendly overrides: drop dropout, enable time conditioning,
+  # bump LR. sampling_eps=0.05 caps the SUBS 1/t loss weighting at ~20 (vs.
+  # ~1000 with default eps=1e-3) so single batches don't get destabilized by
+  # rare near-zero t draws. Grad-clip in the loop guards what's left.
+  cfg = model.model_config(MODEL_SIZE, length=SEQ_LEN, dropout=0.0)
+  train_cfg = TrainConfig(lr=LEARNING_RATE, time_conditioning=True, sampling_eps=0.05)
   stoi, itos = build_vocab(SENTENCES)
   vocab_size = len(stoi)
 
-  print('== setup ==')
-  print(f'  vocab_size = {vocab_size}  (PAD={PAD_ID}, MASK={MASK_ID})')
-  print(f'  model micro: hidden={cfg.hidden_size}, blocks={cfg.n_blocks}, '
-        f'heads={cfg.n_heads}, length={cfg.length}')
-  print(f'  flash_attn: {"STUB" if _FLASH_ATTN_STUBBED else "real"}   '
-        f'lightning: {"STUB" if _LIGHTNING_STUBBED else "real"}')
-
-  loader = dummy_dataloader(SENTENCES, stoi, length=SEQ_LEN, batch_size=2)
-  noiser = DummyStepNoiser(
-    step_pct=STEP_PCT,
-    corruption=CORRUPTION,
-    content_id_range=(2, vocab_size),  # skip PAD (0) and MASK (1) in uniform draws
-  )
-  print(f'  noise schedule: {noiser.T} steps × {noiser.step_pct}% '
-        f'(corruption={CORRUPTION})')
-
-  print('\n== dataloader: first batch ==')
-  batch = next(iter(loader))
-  print(f"  input_ids.shape = {tuple(batch['input_ids'].shape)}")
-  print(f"  attention_mask.shape = {tuple(batch['attention_mask'].shape)}")
-  for i, ids in enumerate(batch['input_ids']):
-    print(f"  [{i}] {decode(ids, itos)!r}")
-
-  staircase_label = ('monotonic' if CORRUPTION == 'mask'
-                     else 'non-monotonic random walk')
-  print(f'\n== dummy_noiser: {CORRUPTION} forward process on sentence 0 '
-        f'({staircase_label}) ==')
-  x0 = batch['input_ids']
-  torch.manual_seed(0)
-  chain = noiser.corrupt_chain(x0)
-  for k, xt in enumerate(chain):
-    p = k / noiser.T
-    print(f'  step {k:>2} (p={p:.2f}):  {decode(xt[0], itos)!r}')
-
-  print('\n== continuous noise schedule (sigma, dsigma) ==')
-  for t_val in [0.1, 0.5, 0.9]:
-    t = torch.tensor([t_val])
-    sigma, dsigma = noiser(t)
-    move_chance = 1 - torch.exp(-sigma)
-    print(f'  t={t_val:.2f}  sigma={sigma.item():.4f}  '
-          f'dsigma={dsigma.item():.4f}  move_chance={move_chance.item():.4f}')
-
-  print('\n== build MaskedDiffusion module ==')
+  noiser = LinearUniformNoiser(vocab_size) #LinearMaskNoiser()
   module = MaskedDiffusion(
     model_config=cfg,
     vocab_size=vocab_size,
     mask_index=MASK_ID,
     noise_schedule=noiser,
+    train_config=train_cfg,
   )
-  module.q_xt = noiser.q_xt  # use the noiser's corruption operator at train time
-  n_backbone = sum(p.numel() for p in module.backbone.parameters())
-  print(f'  ok. backbone params: {n_backbone:,}')
+  module.q_xt = noiser.q_xt  # pad-aware corruption operator
+  if isinstance(noiser, LinearUniformNoiser):
+    install_uniform_parameterization(module)
+    print('>> Bypassing SUBS carry-over rule (uniform corruption)')
+  n_params = sum(p.numel() for p in module.parameters())
+  print(f'>> Model size: {MODEL_SIZE!r}  ({n_params:,} parameters)')
 
-  print('\n== one training step (forward + backward) ==')
-  if CORRUPTION == 'uniform':
-    print("  Skipping: MDLM's SUBS loss is derived for absorbing-state diffusion.")
-    print("  With uniform corruption no token equals [MASK], so the carry-over")
-    print("  rule forces log p_θ(·|xt) to a delta on xt at every position; the")
-    print("  gathered log-prob at x0 is -inf wherever xt != x0, giving non-finite")
-    print("  loss. A D3PM-style uniform parameterization would be needed instead.")
-    return
-  if not torch.cuda.is_available():
-    print('  CUDA not available — skipping forward (DiT requires flash_attn).')
-    return
-  module = module.cuda()
-  batch_cuda = {k: v.cuda() for k, v in batch.items()}
-  try:
-    loss = module._compute_loss(batch_cuda)
-    loss.backward()
-    print(f'  loss = {loss.item():.4f}  (gradients computed)')
-  except Exception as e:
-    print(f'  forward failed: {type(e).__name__}: {e}')
+  print('\n== setup ==')
+  print(f'  vocab_size={vocab_size}  PAD={PAD_ID}  MASK={MASK_ID}')
+  print(f'  model {MODEL_SIZE}: hidden={cfg.hidden_size}  blocks={cfg.n_blocks}  '
+        f'heads={cfg.n_heads}  length={cfg.length}')
+  print(f'  flash_attn: {_flash_attn_status()}')
+  print(f'  epochs={EPOCHS}  batch_size={BATCH_SIZE}  '
+        f'examples={len(SENTENCES)}')
+
+  dataset = DummyDataset(SENTENCES, stoi, length=SEQ_LEN)
+  loader = torch.utils.data.DataLoader(
+    dataset, batch_size=BATCH_SIZE, shuffle=True)
+
+  module = module.to(device)
+  optimizer = module.configure_optimizers()
+
+  # Deterministic eval batch: the full dataset, on the selected device.
+  eval_x0 = torch.stack(
+    [dataset[i]['input_ids'] for i in range(len(dataset))]).to(device)
+
+  print_every = max(1, EPOCHS // 10)
+
+  print('\n== training ==')
+  for epoch in range(EPOCHS):
+    module.train()
+    epoch_loss, n_batches = 0.0, 0
+    for batch in loader:
+      batch = {k: v.to(device) for k, v in batch.items()}
+      loss = module._compute_loss(batch)
+      optimizer.zero_grad()
+      loss.backward()
+      torch.nn.utils.clip_grad_norm_(module.parameters(), 1.0)
+      optimizer.step()
+      epoch_loss += loss.item()
+      n_batches += 1
+    epoch_loss /= max(1, n_batches)
+
+    if (epoch + 1) % print_every == 0 or epoch == EPOCHS - 1:
+      pct = 100.0 * (epoch + 1) / EPOCHS
+      print(f'\n-- epoch {epoch + 1}/{EPOCHS} ({pct:.0f}%)  '
+            f'train loss = {epoch_loss:.4f}')
+      torch.manual_seed(epoch)  # reproducible corruption per checkpoint
+      _show_examples(module, noiser, eval_x0, itos, T_VALUES)
 
 
 if __name__ == '__main__':

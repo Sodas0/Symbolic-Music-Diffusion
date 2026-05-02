@@ -104,7 +104,7 @@ class MaskedDiffusion(L.LightningModule):
   def forward(self, x, sigma):
     """Returns log p_theta(x0 | xt), shape [B, L, V]."""
     sigma = self._process_sigma(sigma)
-    with torch.cuda.amp.autocast(dtype=torch.float32):
+    with torch.amp.autocast('cuda', dtype=torch.float32):
       logits = self.backbone(x, sigma)
     return self._subs_parameterization(logits, x)
 

@@ -14,8 +14,13 @@ import typing
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
-import flash_attn
-import flash_attn.layers.rotary
+try:
+  import flash_attn
+  import flash_attn.layers.rotary
+  _HAS_FLASH_ATTN = True
+except ImportError:
+  flash_attn = None
+  _HAS_FLASH_ATTN = False
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -114,14 +119,27 @@ def bias_dropout_add_scale_fused_inference(
     x, bias, scale, residual, prob, False)
 
 
-def modulate(x, shift, scale):
-  return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
+# function overload — typed version, picked up by the @torch.jit.script
+# `modulate_fused` below at script-compile time. No unsqueeze: callers using
+# modulate_fused chunk along dim=2 of `[:, None]`-prefixed tensors, so shift
+# and scale already carry the singleton seq dim ([B, 1, dim]).
+def modulate(x: torch.Tensor,
+             shift: torch.Tensor,
+             scale: torch.Tensor) -> torch.Tensor:
+  return x * (1 + scale) + shift
 
 
 @torch.jit.script
 def modulate_fused(x: torch.Tensor,
                    shift: torch.Tensor,
                    scale: torch.Tensor) -> torch.Tensor:
+  return modulate(x, shift, scale)
+
+
+# function overload — shadows the typed version for any plain-Python caller
+# that passes [B, dim] chunks (no singleton seq dim). modulate_fused is jit-
+# bound to the typed version above and is unaffected by this redefinition.
+def modulate(x, shift, scale):
   return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
 
 
@@ -154,10 +172,26 @@ def rotate_half(x):
   return torch.cat((-x2, x1), dim=-1)
 
 
+def _apply_rotary_emb_fallback(qkv, cos, sin):
+  """Pure-PyTorch rotary for [B, S, 3, H, D] qkv when flash_attn is missing.
+
+  Rotates Q (index 0) and K (index 1); leaves V (index 2) unchanged. Matches
+  flash_attn's non-interleaved rotary convention: out[..., :D/2] = x1*cos -
+  x2*sin, out[..., D/2:] = x2*cos + x1*sin.
+  """
+  cos_full = torch.cat([cos, cos], dim=-1)[None, :, None, None, :]
+  sin_full = torch.cat([sin, sin], dim=-1)[None, :, None, None, :]
+  qk = qkv[:, :, :2]
+  qk_rot = qk * cos_full + rotate_half(qk) * sin_full
+  return torch.cat([qk_rot, qkv[:, :, 2:3]], dim=2)
+
+
 def apply_rotary_pos_emb(qkv, cos, sin):
   cos = cos[0, :, 0, 0, :cos.shape[-1] // 2]
   sin = sin[0, :, 0, 0, :sin.shape[-1] // 2]
-  return flash_attn.layers.rotary.apply_rotary_emb_qkv_(qkv, cos, sin)
+  if _HAS_FLASH_ATTN:
+    return flash_attn.layers.rotary.apply_rotary_emb_qkv_(qkv, cos, sin)
+  return _apply_rotary_emb_fallback(qkv, cos, sin)
 
 
 class LayerNorm(nn.Module):
@@ -167,7 +201,7 @@ class LayerNorm(nn.Module):
     self.dim = dim
 
   def forward(self, x):
-    with torch.cuda.amp.autocast(enabled=False):
+    with torch.amp.autocast('cuda', enabled=False):
       x = F.layer_norm(x.float(), [self.dim])
     return x * self.weight[None, None, :]
 
@@ -265,21 +299,31 @@ class DDiTBlock(nn.Module):
                     'b s (three h d) -> b s three h d',
                     three=3,
                     h=self.n_heads)
-    with torch.cuda.amp.autocast(enabled=False):
+    with torch.amp.autocast('cuda', enabled=False):
       cos, sin = rotary_cos_sin
       qkv = apply_rotary_pos_emb(
         qkv, cos.to(qkv.dtype), sin.to(qkv.dtype))
-    qkv = rearrange(qkv, 'b s ... -> (b s) ...')
-    if seqlens is None:
-      cu_seqlens = torch.arange(
-        0, (batch_size + 1) * seq_len, step=seq_len,
-        dtype=torch.int32, device=qkv.device)
+    if _HAS_FLASH_ATTN:
+      qkv_flat = rearrange(qkv, 'b s ... -> (b s) ...')
+      if seqlens is None:
+        cu_seqlens = torch.arange(
+          0, (batch_size + 1) * seq_len, step=seq_len,
+          dtype=torch.int32, device=qkv_flat.device)
+      else:
+        cu_seqlens = seqlens.cumsum(-1)
+      x = flash_attn.flash_attn_interface.flash_attn_varlen_qkvpacked_func(
+        qkv_flat, cu_seqlens, seq_len, 0., causal=False)
+      x = rearrange(x, '(b s) h d -> b s (h d)', b=batch_size)
     else:
-      cu_seqlens = seqlens.cumsum(-1)
-    x = flash_attn.flash_attn_interface.flash_attn_varlen_qkvpacked_func(
-      qkv, cu_seqlens, seq_len, 0., causal=False)
-
-    x = rearrange(x, '(b s) h d -> b s (h d)', b=batch_size)
+      # SDPA fallback: all sequences in this batch share length, so the varlen
+      # path collapses to a regular padded attention. qkv: [B, S, 3, H, D] ->
+      # Q/K/V each [B, H, S, D] for SDPA.
+      q, k, v = qkv.unbind(dim=2)
+      q = q.transpose(1, 2)
+      k = k.transpose(1, 2)
+      v = v.transpose(1, 2)
+      x = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+      x = rearrange(x.transpose(1, 2), 'b s h d -> b s (h d)')
 
     x = bias_dropout_scale_fn(self.attn_out(x),
                               None,
@@ -363,10 +407,13 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
 
     rotary_cos_sin = self.rotary_emb(x)
 
-    with torch.cuda.amp.autocast(dtype=torch.bfloat16):
-      for i in range(len(self.blocks)):
-        x = self.blocks[i](x, rotary_cos_sin, c, seqlens=None)
-      x = self.output_layer(x, c)
+    # Pascal GPUs (GTX 1080 / 1080 Ti, sm_61) have no native bf16 and crippled
+    # fp16 throughput (1:64 of fp32). Disable the bf16 autocast and run fp32.
+    # Restore on Ampere+ hardware.
+    # with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+    for i in range(len(self.blocks)):
+      x = self.blocks[i](x, rotary_cos_sin, c, seqlens=None)
+    x = self.output_layer(x, c)
 
     return x
     
