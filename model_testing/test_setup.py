@@ -11,7 +11,7 @@ from __future__ import annotations
 import torch
 
 import model
-from train import MaskedDiffusion, NoiseSchedule, TrainConfig
+from mdlm_style_train import MaskedDiffusion, NoiseSchedule, TrainConfig
 
 
 # ---------------------------------------------------------------------------

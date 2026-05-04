@@ -47,19 +47,12 @@ class ModelConfig:
   dropout: float = 0.1
 
 
-_PRESETS = {
+PRESETS = {
   'micro':  ModelConfig(hidden_size=64,   cond_dim=32,  length=256,  n_blocks=8,  n_heads=4),
   'tiny':   ModelConfig(hidden_size=512,  cond_dim=128, length=1024, n_blocks=8,  n_heads=8),
   'small':  ModelConfig(hidden_size=768,  cond_dim=128, length=1024, n_blocks=12, n_heads=12),
   'medium': ModelConfig(hidden_size=1024, cond_dim=128, length=1024, n_blocks=24, n_heads=16),
 }
-
-
-def model_config(size: str = 'small', **overrides) -> ModelConfig:
-  if size not in _PRESETS:
-    raise ValueError(f"Unknown size '{size}'. Choose from {list(_PRESETS)}.")
-  cfg = ModelConfig(**{**_PRESETS[size].__dict__, **overrides})
-  return cfg
 
 
 def build_dit(size_or_config, vocab_size: int) -> 'DIT':

@@ -24,6 +24,9 @@ _BINS = np.concatenate([
     np.linspace(5.0, 20.0, 16),    # Long:   16 tokens, 1 s step
 ])
 
+# Total tokens: 128 pitch + 128 velocity + 106 duration + 106 timeshift + 1 pad (EOS)
+# Vocab size = 469
+
 def _quantize(value, bins=_BINS):
     diff = np.abs(bins - value) # How far is value from each quantization point
     return int(np.argmin(diff)) # Get index of best-fit quantization point and convert to normal int
@@ -46,7 +49,7 @@ def midi_to_structured_text(midi_file, text_file_output, pad_to_length=0):
         if i + 1 < len(notes):
             time_shift = max(notes[i + 1].start - note.start, 0.0)
         else:
-            time_shift = 0.0
+            time_shift = 0.0 # last note has no time shift
 
         lines.append(" ".join([
             f"PITCH_{note.pitch}",
