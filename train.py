@@ -2,6 +2,9 @@
 import torch
 import model as model_lib
 
+import tokenizer
+import dataloader
+
 @dataclass
 class TrainConfig:
   epochs: int = 64
@@ -29,7 +32,7 @@ def main(train_config, model_config):
 
   noiser = None # TODO
   
-  vocab_size = None # TODO
+  vocab_size = dataloader.VOCAB_SIZE
   
   model = model_lib.DIT(model_config, vocab_size)
   model = model.to(device)
