@@ -128,3 +128,4 @@ if __name__ == '__main__':
     print(f'>> vocab size: {VOCAB_SIZE}  (PAD={PAD_ID}, MASK={MASK_IDs})')
     print(f'>> ids:        {tuple(ids.shape)}  dtype={ids.dtype}')
     print(f'>> first 16:   {ids[:16].tolist()}')
+    print(ids)
