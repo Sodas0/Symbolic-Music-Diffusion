@@ -1,0 +1,46 @@
+import tokenizer
+import dataloader
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset
+
+
+
+def MaskingCorruption(batch, attention_masks, mask_ids, pad_id, corruption_distribution = 'uniform'):
+    batch_size = batch.shape[0]
+
+    if corruption_distribution == 'uniform':
+        corruption_amounts = np.random.rand(batch_size)
+
+    token_count = attention_masks.sum(dim = 1)
+
+    num_to_corrupt = torch.ceil(corruption_amounts*token_count)
+
+    torch.stack([torch.randperm(token_count) for _ in range(batch_size)])
+
+    corrupt_batch = 
+
+
+
+
+
+# ---------------------------------------------------------------------------
+# Smoke test
+# ---------------------------------------------------------------------------
+if __name__ == "__main__":
+    dataset = dataloader.SymbolicMusicDataset("./data/textro/test")
+    loader = DataLoader(
+        dataset,
+        batch_size=5,
+        shuffle=True,
+        num_workers=0,
+        drop_last=False, # Use for train not otherwise
+        pin_memory=torch.cuda.is_available(),
+    )
+    batch = next(iter(loader))
+    print(batch['input_ids'], batch['attention_mask'].shape)
+    print(batch['input_ids'].shape, batch['attention_mask'].shape)
+    corruptor = MaskingCorruption
+
+    print(corruptor(batch))

@@ -25,12 +25,7 @@ def main(train_config, model_config):
   else:
     print('>> CUDA not available — loading model to CPU (training will be slow)')
 
-  SEQ_LEN = 64
-  BATCH_SIZE = 1 # 1 for testing
-  T_VALUES = (0.3, 0.5, 0.7)  # corruption levels to show
-  MODEL_SIZE = 'micro' # micro for testing
-
-  noiser = None # TODO
+  corruptor = None # TODO
   
   vocab_size = dataloader.VOCAB_SIZE
   
@@ -39,7 +34,7 @@ def main(train_config, model_config):
 
   dataloader = None # TODO
   optimizer = torch.optim.AdamW(
-      list(model.parameters()) + list(noiser.parameters()), # Noiser often will have no learnable parameters, included just in case a learnable noise schedule is used later
+      list(model.parameters()) + list(corruptor.parameters()), # Noiser often will have no learnable parameters, included just in case a learnable noise schedule is used later
       lr=train_config.lr,
       betas=(train_config.beta1, train_config.beta2),
       eps=train_config.eps,
@@ -56,6 +51,8 @@ def main(train_config, model_config):
 
 
 if __name__ == '__main__':
+
+  MODEL_SIZE = 'micro' # micro for testing
   train_config = TrainConfig()
 
   model_config = None
@@ -63,6 +60,6 @@ if __name__ == '__main__':
     # Create custom config, not implimented
     None
   else:
-    model_config = model.PRESETS(MODEL_SIZE)
+    model_config = model_lib.PRESETS(MODEL_SIZE)
 
   main(train_config, model_config)
