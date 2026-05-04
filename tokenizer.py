@@ -30,13 +30,12 @@ TIME_BINS = np.concatenate([ # duration and time-shift bins
     np.linspace(1.0, 4.9,  40),    # Medium: 40 tokens, 100 ms step
     np.linspace(5.0, 20.0, 16),    # Long:   16 tokens, 1 s step
 ])
-PITCH_BINS = [p for p in range(128)]
-VELOCITY_BINS = [p for p in range(128)]
+PITCH_BINS      = [p for p in range(128)]
+VELOCITY_BINS   = [p for p in range(128)]
 
-PAD_ID:     int = 0
-MASK_IDs = [i+1 for i in range(len(MASK_TOKENS))]
-VOCAB_SIZE: int = 1 + len(MASK_IDs) + 2*len(TIME_BINS) + len(PITCH_BINS) + len(VELOCITY_BINS)
-
+PAD_ID      = 0
+MASK_IDs    = [i+1 for i in range(len(MASK_TOKENS))]
+VOCAB_SIZE  = 1 + len(MASK_IDs) + 2*len(TIME_BINS) + len(PITCH_BINS) + len(VELOCITY_BINS)
 
 
 stoi: dict[str, int] = {}
@@ -111,8 +110,7 @@ def tokenize(path: str | Path, seq_len: int = 1024) -> torch.Tensor:
 
     # pad or truncate to seq_len
     if len(ids) != seq_len:
-        print(f"ERROR: {path} file has length {len(ids)}, should be {seq_len}")
-        return None
+        assert len(ids) == seq_len, f"ERROR: {path} file has length {len(ids)}, should be {seq_len}"
    
     out = torch.tensor(ids, dtype=torch.long)
     return out
