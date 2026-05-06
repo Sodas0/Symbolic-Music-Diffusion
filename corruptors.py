@@ -11,7 +11,7 @@ def MaskingCorruption(batch, attention_masks, mask_ids, pad_id, corruption_distr
     batch_size = batch.shape[0]
 
     if corruption_distribution == 'uniform':
-        corruption_amounts = np.random.rand(batch_size)
+        corruption_amounts = torch.rand(batch_size, device=batch.device)
 
     token_count = attention_masks.sum(dim = 1)
 
