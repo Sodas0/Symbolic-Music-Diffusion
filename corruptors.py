@@ -18,8 +18,19 @@ def MaskingCorruption(batch, attention_masks, mask_ids, pad_id, corruption_distr
     num_to_corrupt = torch.ceil(corruption_amounts*token_count)
 
     shuffled = [torch.randperm(int(token_count[i]), device=batch.device) for i in range(batch_size)]
+    num_to_corrupt = num_to_corrupt.long()
 
-    # corrupt_batch = 
+    corrupt_batch = batch.clone()
+    corruption_mask = torch.zeros_like(batch, dtype=torch.bool)
+    mask_ids_tensor = torch.tensor(mask_ids, device=batch.device) # maps each position to its correct mask token
+
+    for i in range(batch_size):
+        indices = shuffled[i][:num_to_corrupt[i]]
+        attr_types = indices % 4 # 0=pitch, 1=vel, 2=duration, 3=timeshift
+        corrupt_batch[i, indices] = mask_ids_tensor[attr_types]
+        corruption_mask[i, indices] = True
+
+    return corrupt_batch, corruption_mask
 
 
 
