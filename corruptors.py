@@ -17,9 +17,9 @@ def MaskingCorruption(batch, attention_masks, mask_ids, pad_id, corruption_distr
 
     num_to_corrupt = torch.ceil(corruption_amounts*token_count)
 
-    torch.stack([torch.randperm(token_count) for _ in range(batch_size)])
+    shuffled = [torch.randperm(int(token_count[i]), device=batch.device) for i in range(batch_size)]
 
-    corrupt_batch = 
+    # corrupt_batch = 
 
 
 
@@ -43,4 +43,4 @@ if __name__ == "__main__":
     print(batch['input_ids'].shape, batch['attention_mask'].shape)
     corruptor = MaskingCorruption
 
-    print(corruptor(batch))
+    print(corruptor(batch['input_ids'], batch['attention_mask'], tokenizer.MASK_IDs, tokenizer.PAD_ID))
