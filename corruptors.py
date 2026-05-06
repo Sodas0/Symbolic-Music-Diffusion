@@ -33,6 +33,9 @@ def MaskingCorruption(batch, attention_masks, mask_ids, pad_id, corruption_distr
     return corrupt_batch, corruption_mask
 
 
+def TokenReplacementCorruption(batch, attention_masks, mask_ids, pad_id, corruption_distribution='uniform'):
+    # TODO
+    pass
 
 
 
