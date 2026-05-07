@@ -30,7 +30,7 @@
 - Paper revisions
 - Any last-minute changes and/or additions
 
-### June 07 - 12
+### June 07 - 12:
 - Paper revisions/edit
 - Turn in final project/report
 
