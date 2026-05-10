@@ -8,7 +8,7 @@
     - Data
     - Tokenization
 - Project management
-- Create mistake-simulation corruption method
+- ~~Create discrete gaussian corruption method~~
 
 **Aahad**
 - ~~get model working~~
