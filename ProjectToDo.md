@@ -1,7 +1,7 @@
 # Tasks per person:
 **Ian**
 - ~~Set up dataset~~
-- Create dataloader
+- ~~Create dataloader~~
 - ~~Create tokenizer~~
 - Integrate everything (except corruption methods) into training script
     - Model
