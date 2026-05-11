@@ -26,6 +26,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 
+import tokenizer
+
 torch._C._jit_set_profiling_mode(False)
 torch._C._jit_set_profiling_executor(False)
 torch._C._jit_override_can_fuse_on_cpu(True)
@@ -59,6 +61,22 @@ def build_dit(size_or_config, vocab_size: int) -> 'DIT':
   """Construct a DIT for the given preset name or `ModelConfig`."""
   cfg = size_or_config if isinstance(size_or_config, ModelConfig) else model_config(size_or_config)
   return DIT(SimpleNamespace(model=cfg), vocab_size=vocab_size)
+
+
+def build_category_table(vocab_size: int) -> torch.Tensor:
+  """[V] LongTensor mapping each vocab id to its category id.
+
+  0 = PAD, 1 = pitch, 2 = velocity, 3 = duration, 4 = time-shift. Category-
+  specific mask tokens (<pMASK>/<vMASK>/<dMASK>/<tMASK>) sit at the start of
+  each content range and inherit that range's category. Boundaries come from
+  tokenizer.py and are the source of truth for the partitioning.
+  """
+  categories = torch.zeros(vocab_size, dtype=torch.long)
+  categories[tokenizer.PITCH_IDS_START      : tokenizer.VELOCITY_IDS_START  ] = 1
+  categories[tokenizer.VELOCITY_IDS_START   : tokenizer.DURATION_IDS_START  ] = 2
+  categories[tokenizer.DURATION_IDS_START   : tokenizer.TIME_SHIFT_IDS_START] = 3
+  categories[tokenizer.TIME_SHIFT_IDS_START : vocab_size               ] = 4
+  return categories
 
 
 # ---------------------------------------------------------------------------
@@ -388,13 +406,24 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
       config.model.cond_dim)
     self.scale_by_sigma = config.model.scale_by_sigma
 
+    # Per-position category restriction: at each position, only logits for
+    # vocab ids in the input token's category survive. (For use see
+    # id_categories in the forward pass).
+    # register_buffer: attach a non-learnable tensor that follows .to(device)
+    # with the module; persistent=False keeps it out of state_dict since the
+    # table is rebuilt from the tokenizer on every __init__.
+    self.register_buffer('id_categories',
+                         build_category_table(vocab_size),
+                         persistent=False)
+
+
   def _get_bias_dropout_scale(self):
     if self.training:
       return bias_dropout_add_scale_fused_train
     else:
       return bias_dropout_add_scale_fused_inference
 
-  def forward(self, indices, sigma):
+  def forward(self, indices, sigma, attention_mask, prediction_mask = None):
     x = self.vocab_embed(indices)
     c = F.silu(self.sigma_map(sigma))
 
@@ -408,5 +437,36 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
       x = self.blocks[i](x, rotary_cos_sin, c, seqlens=None)
     x = self.output_layer(x, c)
 
+
+    # Restrict each position to its input token's category. Relies on the
+    # corruptor preserving category (category-specific MASK tokens) so the
+    # category is recoverable from `indices`.
+
+    # Get category for each id in the sequeence
+    categories = self.id_categories[indices]                              # [B, S]
+    # allow = False along vocab dimension where the vocab token catagory != sequence token catagory
+    # In other words, True where the candidate vocab id's category matches the input position's category
+    allow = categories.unsqueeze(-1) == self.id_categories.view(1, 1, -1)  # [B, S, V]
+    # Put -inf wherever allow = False
+    # This means -inf replaces all predictions in wrong catagories
+    x = x.masked_fill(~allow, float('-inf'))
+
+    # For absorbing state, we only want to predict masked positions, so we need to prevent
+    # other predictions
+
+    # For every position where prediction_mask = 0, set all cells in the voccab dimension of x
+    # equal to -inf except for the token indicated by the input (indices). After softmax this
+    # yields a one-hot at indices[b, s] (zero cross-entropy when target == input).
+    if prediction_mask is not None:
+      # True for positions where prediction mask == 0
+      copy_through = (prediction_mask == 0).unsqueeze(-1)                          # [B, S, 1]
+      # All vocab indices
+      v_range      = torch.arange(self.vocab_size, device=x.device).view(1, 1, -1) # [1, 1, V]
+      # True at every (b, s, v) where v is not the input token at that position
+      not_input    = v_range != indices.unsqueeze(-1)                              # [B, S, V]
+      # If we are copying the token through and the position in the vocab is different from the
+      # input token we want to copy through, then replace it with -inf
+      x = x.masked_fill(copy_through & not_input, float('-inf'))
+
     return x
-    
+
