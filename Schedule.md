@@ -1,9 +1,9 @@
 # Schedule
 
 ### May 03 - 09:
-- Project proposal
-    - Set weekly meeting
-    - Assign tasks
+- ~~Project proposal~~
+    - ~~Set weekly meeting~~
+    - ~~Assign tasks~~
 - Begin implementation
 
 ### May 10 - 16:

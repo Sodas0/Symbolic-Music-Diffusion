@@ -64,14 +64,14 @@ class SymbolicMusicDataloader(DataLoader):
 
     def __iter__(self):
         for batch in super().__iter__():
-            corrupt_ids, abs_delta_sums, t_val = self.corruptor(
+            corrupt_ids, abs_delta_sums, t_vals = self.corruptor(
                 batch['input_ids'], batch['attention_mask']
             )
             yield {
                 **batch,
                 'corrupt_ids':    corrupt_ids,
                 'abs_delta_sums': abs_delta_sums,
-                't_val':    t_val,
+                't_vals':    t_vals,
             }
 
 
@@ -95,4 +95,4 @@ if __name__ == '__main__':
     batch = next(iter(loader))
     print(batch['input_ids'].shape,    batch['attention_mask'].shape)
     print(batch['corrupt_ids'].shape,  batch['t_val'].shape)
-    print(batch['t_val'])
+    print(batch['t_vals'])

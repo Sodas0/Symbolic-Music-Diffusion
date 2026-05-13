@@ -47,6 +47,7 @@ class ModelConfig:
   n_heads: int
   scale_by_sigma: bool = True
   dropout: float = 0.1
+  corrupt_dims: int = 4
 
 
 PRESETS = {
@@ -294,13 +295,13 @@ class DDiTBlock(nn.Module):
     else:
       return bias_dropout_add_scale_fused_inference
 
-  def forward(self, x, rotary_cos_sin, c, seqlens=None):
+  def forward(self, x, rotary_cos_sin, c, attention_mask, seqlens=None):
     batch_size, seq_len = x.shape[0], x.shape[1]
 
     bias_dropout_scale_fn = self._get_bias_dropout_scale()
 
     (shift_msa, scale_msa, gate_msa, shift_mlp,
-     scale_mlp, gate_mlp) = self.adaLN_modulation(c)[:, None].chunk(6, dim=2)
+     scale_mlp, gate_mlp) = self.adaLN_modulation(c).chunk(6, dim=2)
 
     x_skip = x
     x = modulate_fused(self.norm1(x), shift_msa, scale_msa)
@@ -314,6 +315,7 @@ class DDiTBlock(nn.Module):
       cos, sin = rotary_cos_sin
       qkv = apply_rotary_pos_emb(
         qkv, cos.to(qkv.dtype), sin.to(qkv.dtype))
+
     if _HAS_FLASH_ATTN:
       qkv_flat = rearrange(qkv, 'b s ... -> (b s) ...')
       if seqlens is None:
@@ -333,7 +335,9 @@ class DDiTBlock(nn.Module):
       q = q.transpose(1, 2)
       k = k.transpose(1, 2)
       v = v.transpose(1, 2)
-      x = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+      # TODO: This attention masking method won't work with flash attention due to API differences
+      attn_mask = attention_mask.bool()[:, None, None, :] # Get the attention mask set up to broadcast over the input
+      x = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
       x = rearrange(x.transpose(1, 2), 'b s h d -> b s (h d)')
 
     x = bias_dropout_scale_fn(self.attn_out(x),
@@ -374,7 +378,7 @@ class DDitFinalLayer(nn.Module):
     self.adaLN_modulation.bias.data.zero_()
 
   def forward(self, x, c):
-    shift, scale = self.adaLN_modulation(c)[:, None].chunk(2, dim=2)
+    shift, scale = self.adaLN_modulation(c).chunk(2, dim=2)
     x = modulate_fused(self.norm_final(x), shift, scale)
     x = self.linear(x)
     return x
@@ -385,6 +389,7 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
     super().__init__()
     self.config = config
     self.vocab_size = vocab_size
+    self.corrupt_dims = config.model.corrupt_dims 
 
     self.vocab_embed = EmbeddingLayer(config.model.hidden_size,
                                       vocab_size)
@@ -425,7 +430,24 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
 
   def forward(self, indices, sigma, attention_mask, prediction_mask = None):
     x = self.vocab_embed(indices)
-    c = F.silu(self.sigma_map(sigma))
+    B = sigma.shape[0]
+    sigma = sigma.reshape(B, self.corrupt_dims)                            # [B, corrupt_dims]
+    # prepend a zero PAD slot internally so callers don't have to construct one.
+    # Caller-facing sigma stays [B, corrupt_dims]; PAD-position conditioning is silu(TE(0)).
+    pad_slot = torch.zeros(B, 1, device=sigma.device, dtype=sigma.dtype)
+    sigma = torch.cat([pad_slot, sigma], dim=1)                            # [B, corrupt_dims + 1]
+    c_per_cat = self.sigma_map(sigma.reshape(-1))                          # [B*(corrupt_dims+1), cond_dim]
+    c_per_cat = F.silu(c_per_cat).reshape(B, self.corrupt_dims + 1, -1)    # +1 internal slot for PAD
+
+    # get catagory of each token, then clamp into at most corruption dimensions. Ie. if corrupt_dims = 1, then we don't want 4 catagories, we want 1.
+    # clamp upper bound is self.corrupt_dims (largest valid slot index) instead of
+    # corrupt_dims - 1, because slot 0 is PAD and the K user slots live at indices 1..K.
+    # corrupt_dims=1: PAD->0, every real category->1 (the single user-controlled slot).
+    # corrupt_dims=4: PAD->0, pitch->1, vel->2, dur->3, ts->4 (no-op clamp; id_categories is already in 0..4).
+    cats = self.id_categories[indices].clamp(max=self.corrupt_dims)        # [B, S]
+    batch_idx = torch.arange(B, device=indices.device).unsqueeze(-1)       # [B, 1]
+    # Grab the correct c_embedding for each position's catagory to get the right embedding for each position in the sequence.
+    c = c_per_cat[batch_idx, cats]                                         # [B, S, cond_dim]
 
     rotary_cos_sin = self.rotary_emb(x)
 
@@ -434,7 +456,7 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
     # Restore on Ampere+ hardware.
     # with torch.amp.autocast('cuda', dtype=torch.bfloat16):
     for i in range(len(self.blocks)):
-      x = self.blocks[i](x, rotary_cos_sin, c, seqlens=None)
+      x = self.blocks[i](x, rotary_cos_sin, c, attention_mask, seqlens=None)
     x = self.output_layer(x, c)
 
 
