@@ -1,0 +1,90 @@
+----------------------------------------------------------------
+Run the test script
+----------------------------------------------------------------
+
+Best available checkpoint: epoch 33 (lowest val loss = 3.1940)
+
+--- Option 1: Single random run ---
+
+python test.py \
+    --checkpoint saved_models/micro/DiscreteGaussianCorruption/DIT_epoch=33_val=3.1940.pt \
+    --model_size micro \
+    --test_dir data/textro/test \
+    --batch_size 256 \
+    --num_workers 4
+
+--- Option 2: Multiple random runs → reports mean ± std ---
+
+python test.py \
+    --checkpoint saved_models/micro/DiscreteGaussianCorruption/DIT_epoch=33_val=3.1940.pt \
+    --model_size micro \
+    --test_dir data/textro/test \
+    --batch_size 256 \
+    --num_workers 4 \
+    --runs 10
+
+--- Option 3: Multiple reproducible runs → same numbers every time ---
+
+python test.py \
+    --checkpoint saved_models/micro/DiscreteGaussianCorruption/DIT_epoch=33_val=3.1940.pt \
+    --model_size micro \
+    --test_dir data/textro/test \
+    --batch_size 256 \
+    --num_workers 4 \
+    --runs 10 \
+    --seed 42
+
+----------------------------------------------------------------
+ARGUMENTS EXPLAINED
+----------------------------------------------------------------
+
+--checkpoint    Path to the trained model weights (.pt file).
+                All checkpoints are in:
+                saved_models/micro/DiscreteGaussianCorruption/
+
+--model_size    Must match what the checkpoint was trained with.
+                Options: micro / tiny / small / medium
+
+--test_dir      The held-out test split directory.
+
+--batch_size    How many sequences to process at once.
+
+--num_workers   Background data loading workers.
+
+--runs          How many times to run the full evaluation.
+                Default: 1 (single result).
+                Set to 10 to get mean ± std across different
+                random corruptions.
+
+--seed          Optional integer seed.
+                If omitted: corruption is random each run (different
+                results every time).
+                If given (e.g. --seed 42): run i uses seed 42+i, so
+                the same 10 corruptions are applied every time the
+                command is run → fully reproducible mean ± std.
+
+----------------------------------------------------------------
+WHAT THE OUTPUT MEANS
+----------------------------------------------------------------
+
+For --runs 1, the script prints two tables (ALL tokens / CHANGED only).
+For --runs > 1, each individual run is printed, then a final
+AGGREGATE table showing mean ± std across all runs.
+
+For each of the 4 attributes (pitch, velocity, duration, time_shift):
+
+  Mean distance  - average error in real units
+                   pitch/velocity: semitones or velocity units (0-127)
+                   duration/time_shift: seconds
+
+  Exact accuracy - % of tokens predicted exactly right
+
+  By corruption level (t) - same metrics split into 4 bands:
+                   t=[0.00,0.25)  lightly corrupted
+                   t=[0.25,0.50)
+                   t=[0.50,0.75)
+                   t=[0.75,1.00)  heavily corrupted
+
+  Expect accuracy to go DOWN and mean_dist to go UP as t increases.
+
+================================================================

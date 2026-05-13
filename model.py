@@ -14,14 +14,17 @@ import typing
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
+import torch
 try:
   import flash_attn
   import flash_attn.layers.rotary
-  _HAS_FLASH_ATTN = True
+  # Flash attention requires Ampere (sm_80) or newer. Turing (sm_75, e.g. RTX
+  # 2080 Ti) and older GPUs crash at runtime even if the package is installed.
+  _sm = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+  _HAS_FLASH_ATTN = _sm[0] >= 8
 except ImportError:
   flash_attn = None
   _HAS_FLASH_ATTN = False
-import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
