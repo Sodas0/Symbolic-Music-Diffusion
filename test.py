@@ -1,0 +1,343 @@
+"""
+Evaluation script for the Symbolic Music Diffusion model.
+
+Loads a trained DIT checkpoint, runs it on the held-out test set, and
+reports a semantic reconstruction quality metric that is aware of each
+token attribute's numeric meaning:
+
+  pitch / velocity  →  direct integer distance  (semitones / velocity units)
+  duration / time_shift  →  distance in seconds  (via TIME_BINS lookup)
+
+"""
+
+import argparse
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+import model as model_lib
+import tokenizer
+import dataloader
+import corruptors
+
+
+# ---------------------------------------------------------------------------
+# Semantic value helpers
+# ---------------------------------------------------------------------------
+
+_time_bins_cache: dict = {}
+
+def _time_bins(device: torch.device) -> torch.Tensor:
+    key = str(device)
+    if key not in _time_bins_cache:
+        _time_bins_cache[key] = torch.tensor(
+            tokenizer.TIME_BINS, dtype=torch.float32, device=device
+        )
+    return _time_bins_cache[key]
+
+
+def ids_to_values(ids: torch.Tensor, categories: torch.Tensor) -> torch.Tensor:
+    """Convert token IDs to continuous semantic values.
+
+    pitch / velocity  →  raw integer value (0-127)
+    duration / time_shift  →  seconds from TIME_BINS
+    PAD / MASK  →  0.0  (callers should mask these positions out)
+
+    ids:        LongTensor  [B, S]
+    categories: LongTensor  [B, S]  (0=PAD, 1=pitch, 2=vel, 3=dur, 4=ts)
+    returns:    FloatTensor [B, S]
+    """
+    tb = _time_bins(ids.device)
+    values = torch.zeros(ids.shape, dtype=torch.float32, device=ids.device)
+
+    p  = categories == 1
+    v  = categories == 2
+    d  = categories == 3
+    ts = categories == 4
+
+    if p.any():
+        values[p]  = (ids[p]  - tokenizer.PITCH_IDS_START      - 1).float()
+    if v.any():
+        values[v]  = (ids[v]  - tokenizer.VELOCITY_IDS_START   - 1).float()
+    if d.any():
+        dur_bin    = (ids[d]  - tokenizer.DURATION_IDS_START   - 1).clamp(0, len(tokenizer.TIME_BINS) - 1)
+        values[d]  = tb[dur_bin]
+    if ts.any():
+        ts_bin     = (ids[ts] - tokenizer.TIME_SHIFT_IDS_START - 1).clamp(0, len(tokenizer.TIME_BINS) - 1)
+        values[ts] = tb[ts_bin]
+
+    return values
+
+
+# ---------------------------------------------------------------------------
+# Evaluation
+# ---------------------------------------------------------------------------
+
+# human-readable names and units for each attribute category id
+_ATTR = {
+    1: ('pitch',      'semitones'),
+    2: ('velocity',   'vel units'),
+    3: ('duration',   'seconds'),
+    4: ('time_shift', 'seconds'),
+}
+
+_T_EDGES = [0.0, 0.25, 0.50, 0.75, 1.01]  # corruption-level bin edges
+
+
+@torch.no_grad()
+def evaluate(
+    model:      model_lib.DIT,
+    test_dir:   str,
+    device:     torch.device,
+    batch_size: int = 32,
+    num_workers: int = 2,
+) -> dict:
+    """Run the model on the test set; return per-attribute metric dicts.
+
+    For each attribute the returned dict contains:
+        mean_dist  -  mean semantic distance over all evaluated tokens
+        accuracy   -  fraction of tokens predicted exactly right
+        n_tokens   -  total tokens evaluated
+        by_t       -  list of dicts (one per t-bin) with mean_dist and n
+
+    Metrics are computed separately for:
+        'all'      -  every real (non-PAD) token
+        'changed'  -  only positions the corruptor actually modified
+    """
+    model.eval()
+
+    dataset = dataloader.SymbolicMusicDataset(test_dir)
+    loader  = dataloader.SymbolicMusicDataloader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        drop_last=False,
+        pin_memory=(device.type == 'cuda'),
+        corruptor=corruptors.DiscreteGaussianCorruption,
+    )
+
+    # category table – maps vocab id → category id
+    id_categories = model_lib.build_category_table(tokenizer.VOCAB_SIZE).to(device)
+
+    n_files = len(dataset)
+    n_tbins = len(_T_EDGES) - 1
+    print(f">> Dataset: {n_files} sequences  |  batch_size={batch_size}  |  batches={-(-n_files // batch_size)}")
+
+    def _empty_acc():
+        return {
+            'sum_dist':  [0.0] * n_tbins,
+            'sum_exact': [0]   * n_tbins,
+            'n':         [0]   * n_tbins,
+        }
+
+    # accumulators keyed by (subset, cat_id)
+    # subset ∈ {'all', 'changed'}
+    acc = {
+        subset: {cat_id: _empty_acc() for cat_id in _ATTR}
+        for subset in ('all', 'changed')
+    }
+
+    n_seqs_seen = 0
+    for batch in loader:
+        x0          = batch['input_ids'].to(device)    # [B, S] ground truth
+        corrupt_ids = batch['corrupt_ids'].to(device)  # [B, S]
+        attn_mask   = batch['attention_mask'].to(device).bool()  # [B, S]
+        t_vals      = batch['t_vals'].to(device)       # [B, 4]
+
+        logits = model(
+            indices=corrupt_ids,
+            sigma=t_vals,
+            attention_mask=batch['attention_mask'].to(device),
+            prediction_mask=None,
+        )
+        preds = logits.argmax(dim=-1)  # [B, S]
+
+        categories = id_categories[x0]              # [B, S]
+        pred_vals  = ids_to_values(preds, categories)
+        true_vals  = ids_to_values(x0,   categories)
+        dist       = (pred_vals - true_vals).abs()  # [B, S]
+        exact      = (preds == x0)                  # [B, S]
+
+        n_seqs_seen += x0.shape[0]
+        print(f"\r>> Progress: {n_seqs_seen}/{n_files} sequences", end="", flush=True)
+
+        # masks for the two evaluation subsets
+        changed = (corrupt_ids != x0) & attn_mask
+        subsets = {'all': attn_mask, 'changed': changed}
+
+        for subset, base_mask in subsets.items():
+            for cat_id in _ATTR:
+                # per-attribute corruption level (0-indexed: cat 1→col 0, etc.)
+                cat_t = t_vals[:, cat_id - 1]  # [B]
+
+                for bi in range(n_tbins):
+                    lo, hi   = _T_EDGES[bi], _T_EDGES[bi + 1]
+                    in_t_bin = (cat_t >= lo) & (cat_t < hi)              # [B]
+                    pos      = base_mask & (categories == cat_id) & in_t_bin.unsqueeze(1)
+
+                    if not pos.any():
+                        continue
+
+                    a = acc[subset][cat_id]
+                    a['sum_dist'][bi]  += dist[pos].sum().item()
+                    a['sum_exact'][bi] += exact[pos].sum().item()
+                    a['n'][bi]         += pos.sum().item()
+
+    print(f"\r>> Done. Evaluated {n_seqs_seen}/{n_files} sequences.          ")
+
+    # Aggregate accumulators into clean result dicts
+    results = {}
+    for subset in ('all', 'changed'):
+        results[subset] = {}
+        for cat_id, (attr_name, _) in _ATTR.items():
+            a       = acc[subset][cat_id]
+            n_total = sum(a['n'])
+            sd      = sum(a['sum_dist'])
+            se      = sum(a['sum_exact'])
+
+            by_t = []
+            for bi in range(n_tbins):
+                n = a['n'][bi]
+                by_t.append({
+                    't_range':  (_T_EDGES[bi], _T_EDGES[bi + 1]),
+                    'mean_dist': a['sum_dist'][bi] / n if n > 0 else float('nan'),
+                    'accuracy':  a['sum_exact'][bi] / n if n > 0 else float('nan'),
+                    'n':         n,
+                })
+
+            results[subset][attr_name] = {
+                'mean_dist': sd / n_total if n_total > 0 else float('nan'),
+                'accuracy':  se / n_total if n_total > 0 else float('nan'),
+                'n_tokens':  n_total,
+                'by_t':      by_t,
+            }
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Printing
+# ---------------------------------------------------------------------------
+
+def print_results(results: dict, run_label: str = '') -> None:
+    header = f"  SEMANTIC RECONSTRUCTION QUALITY{f'  [{run_label}]' if run_label else ''}"
+    for subset in ('all', 'changed'):
+        label = 'ALL real tokens' if subset == 'all' else 'CHANGED tokens only'
+        print(f"\n{'=' * 64}")
+        print(f"{header}  —  {label}")
+        print(f"{'=' * 64}")
+        for cat_id, (attr_name, units) in _ATTR.items():
+            stats = results[subset][attr_name]
+            print(f"\n  {attr_name.upper()}")
+            print(f"    Tokens evaluated : {stats['n_tokens']:>10,}")
+            print(f"    Mean distance    : {stats['mean_dist']:>10.4f}  {units}")
+            print(f"    Exact accuracy   : {stats['accuracy'] * 100:>9.2f}%")
+            print(f"    By corruption level (t):")
+            for bt in stats['by_t']:
+                lo, hi = bt['t_range']
+                n      = bt['n']
+                if n == 0:
+                    continue
+                print(
+                    f"      t=[{lo:.2f},{min(hi,1.0):.2f})  "
+                    f"mean_dist={bt['mean_dist']:.4f}  "
+                    f"acc={bt['accuracy']*100:.1f}%  "
+                    f"n={n:,}"
+                )
+    print(f"\n{'=' * 64}\n")
+
+
+def print_aggregated(all_results: list) -> None:
+    """Print mean ± std across multiple runs."""
+    print(f"\n{'=' * 64}")
+    print(f"  AGGREGATE RESULTS  ({len(all_results)} runs)")
+    print(f"{'=' * 64}")
+    for subset in ('all', 'changed'):
+        label = 'ALL real tokens' if subset == 'all' else 'CHANGED tokens only'
+        print(f"\n  [{label}]")
+        for cat_id, (attr_name, units) in _ATTR.items():
+            dists = [r[subset][attr_name]['mean_dist'] for r in all_results]
+            accs  = [r[subset][attr_name]['accuracy']  for r in all_results]
+            print(f"    {attr_name:<12}  "
+                  f"mean_dist = {np.mean(dists):.4f} ± {np.std(dists):.4f}  {units}    "
+                  f"accuracy = {np.mean(accs)*100:.2f} ± {np.std(accs)*100:.2f}%")
+    print(f"\n{'=' * 64}\n")
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Evaluate a trained DIT checkpoint on the test set."
+    )
+    parser.add_argument(
+        '--checkpoint', type=str, required=True,
+        help='Path to a saved .pt state-dict',
+    )
+    parser.add_argument(
+        '--model_size', type=str, default='tiny',
+        choices=list(model_lib.PRESETS.keys()),
+        help='DIT preset size - must match the checkpoint (default: tiny)',
+    )
+    parser.add_argument(
+        '--test_dir', type=str, default='./data/textro/test',
+        help='Directory of test .txt token files (default: ./data/textro/test)',
+    )
+    parser.add_argument('--batch_size',  type=int, default=32)
+    parser.add_argument('--num_workers', type=int, default=2)
+    parser.add_argument(
+        '--runs', type=int, default=1,
+        help='Number of times to run evaluation (default: 1). '
+             'Use >1 to get mean ± std across different random corruptions.',
+    )
+    parser.add_argument(
+        '--seed', type=int, default=None,
+        help='Optional fixed seed. If given, run i uses seed+i so results are '
+             'reproducible. If omitted, corruption is random each run.',
+    )
+    args = parser.parse_args()
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f">> Device: {device}")
+    if device.type == 'cuda':
+        print(f">> GPU:    {torch.cuda.get_device_name(0)}")
+
+    model_config = model_lib.PRESETS[args.model_size]
+    dit = model_lib.DIT(SimpleNamespace(model=model_config), tokenizer.VOCAB_SIZE)
+    dit.load_state_dict(torch.load(args.checkpoint, map_location=device))
+    dit = dit.to(device)
+    print(f">> Loaded: {args.checkpoint}")
+    print(f">> Test dir: {args.test_dir}")
+    print(f">> Runs: {args.runs}  |  Seed: {'random each run' if args.seed is None else f'{args.seed}+i'}")
+
+    all_results = []
+    for i in range(args.runs):
+        if args.seed is not None:
+            s = args.seed + i
+            torch.manual_seed(s)
+            np.random.seed(s)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(s)
+
+        print(f"\n-- Run {i + 1}/{args.runs}" + (f"  (seed={args.seed + i})" if args.seed is not None else "") + " --")
+        results = evaluate(
+            dit,
+            args.test_dir,
+            device,
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+        )
+        all_results.append(results)
+        print_results(results, run_label=f"run {i + 1}/{args.runs}")
+
+    if args.runs > 1:
+        print_aggregated(all_results)
+
+
+if __name__ == '__main__':
+    main()
