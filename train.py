@@ -14,11 +14,11 @@ import corruptors
 @dataclass
 class TrainConfig:
   epochs: int = 64
-  lr: float = 3e-3
+  lr: float = 5e-3
   beta1: float = 0.9
   beta2: float = 0.999
   eps: float = 1e-8
-  weight_decay: float = 0.0
+  weight_decay: float = 0.001
   sampling_eps: float = 1e-3
   antithetic_sampling: bool = True # Ensures that each batch has a good distribution over samples with different amounts of corruption
   time_conditioning: bool = True
