@@ -13,8 +13,8 @@ import corruptors
 
 @dataclass
 class TrainConfig:
-  epochs: int = 64
-  lr: float = 5e-3
+  epochs: int = 128
+  lr: float = 3e-3
   beta1: float = 0.9
   beta2: float = 0.999
   eps: float = 1e-8

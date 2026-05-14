@@ -34,7 +34,7 @@ def UniformCorruption(batch, attention_masks, pad_id, corruption_amounts):
     # Replaces tokens with a uniformly random token from the same attribute category
     # (pitch stays pitch, velocity stays velocity, etc.) rather than the full vocab.
     # This is intentional as cross-category replacement would corrupt the sequence structure.
-    # Category is determined by token value via bucketize, not by position, so it stays correct 
+    # Category is determined by token value via bucketize, not by position, so it stays correct
     # even if a sequence has malformed tokens.
     batch_size = batch.shape[0]
 
@@ -69,6 +69,11 @@ def UniformCorruption(batch, attention_masks, pad_id, corruption_amounts):
         corruption_mask[i, indices] = True
 
     return corrupt_batch, corruption_mask
+
+
+def HarmonyCorruption(batch):
+    None
+    #TODO
 
 
 def DiscreteGaussianCorruption(batch, attention_masks):
