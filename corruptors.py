@@ -21,6 +21,14 @@ def MaskingCorruption(batch, attention_masks, mask_ids, pad_id):
     return "Not yet implimented"
 
 
+def UniformCorruption(batch):
+    None
+    #TODO
+
+
+def HarmonyCorruption(batch):
+    None
+    #TODO
 
 
 def DiscreteGaussianCorruption(batch, attention_masks):

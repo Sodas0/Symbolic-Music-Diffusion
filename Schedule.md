@@ -4,14 +4,16 @@
 - ~~Project proposal~~
     - ~~Set weekly meeting~~
     - ~~Assign tasks~~
-- Begin implementation
+- ~~Begin implementation~~
 
 ### May 10 - 16:
-- Completed training pipeline
-- Begin training models
+- ~~Completed training pipeline~~
+- ~~Begin training models~~ 
+- Corruption methods finished
 
 ### May 17 - 23:
 - Models finished training
+- WandB setup
 - Completed testing script
 - Begin testing
     - Tests to run:
