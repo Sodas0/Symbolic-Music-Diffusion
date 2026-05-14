@@ -14,17 +14,22 @@ import typing
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
+import torch
 try:
   import flash_attn
   import flash_attn.layers.rotary
-  _HAS_FLASH_ATTN = True
+  # Flash attention requires Ampere (sm_80) or newer. Turing (sm_75, e.g. RTX
+  # 2080 Ti) and older GPUs crash at runtime even if the package is installed.
+  _sm = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+  _HAS_FLASH_ATTN = _sm[0] >= 8
 except ImportError:
   flash_attn = None
   _HAS_FLASH_ATTN = False
-import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
+
+import tokenizer
 
 torch._C._jit_set_profiling_mode(False)
 torch._C._jit_set_profiling_executor(False)
@@ -45,6 +50,7 @@ class ModelConfig:
   n_heads: int
   scale_by_sigma: bool = True
   dropout: float = 0.1
+  corrupt_dims: int = 4
 
 
 PRESETS = {
@@ -59,6 +65,22 @@ def build_dit(size_or_config, vocab_size: int) -> 'DIT':
   """Construct a DIT for the given preset name or `ModelConfig`."""
   cfg = size_or_config if isinstance(size_or_config, ModelConfig) else model_config(size_or_config)
   return DIT(SimpleNamespace(model=cfg), vocab_size=vocab_size)
+
+
+def build_category_table(vocab_size: int) -> torch.Tensor:
+  """[V] LongTensor mapping each vocab id to its category id.
+
+  0 = PAD, 1 = pitch, 2 = velocity, 3 = duration, 4 = time-shift. Category-
+  specific mask tokens (<pMASK>/<vMASK>/<dMASK>/<tMASK>) sit at the start of
+  each content range and inherit that range's category. Boundaries come from
+  tokenizer.py and are the source of truth for the partitioning.
+  """
+  categories = torch.zeros(vocab_size, dtype=torch.long)
+  categories[tokenizer.PITCH_IDS_START      : tokenizer.VELOCITY_IDS_START  ] = 1
+  categories[tokenizer.VELOCITY_IDS_START   : tokenizer.DURATION_IDS_START  ] = 2
+  categories[tokenizer.DURATION_IDS_START   : tokenizer.TIME_SHIFT_IDS_START] = 3
+  categories[tokenizer.TIME_SHIFT_IDS_START : vocab_size               ] = 4
+  return categories
 
 
 # ---------------------------------------------------------------------------
@@ -276,13 +298,13 @@ class DDiTBlock(nn.Module):
     else:
       return bias_dropout_add_scale_fused_inference
 
-  def forward(self, x, rotary_cos_sin, c, seqlens=None):
+  def forward(self, x, rotary_cos_sin, c, attention_mask, seqlens=None):
     batch_size, seq_len = x.shape[0], x.shape[1]
 
     bias_dropout_scale_fn = self._get_bias_dropout_scale()
 
     (shift_msa, scale_msa, gate_msa, shift_mlp,
-     scale_mlp, gate_mlp) = self.adaLN_modulation(c)[:, None].chunk(6, dim=2)
+     scale_mlp, gate_mlp) = self.adaLN_modulation(c).chunk(6, dim=2)
 
     x_skip = x
     x = modulate_fused(self.norm1(x), shift_msa, scale_msa)
@@ -296,6 +318,7 @@ class DDiTBlock(nn.Module):
       cos, sin = rotary_cos_sin
       qkv = apply_rotary_pos_emb(
         qkv, cos.to(qkv.dtype), sin.to(qkv.dtype))
+
     if _HAS_FLASH_ATTN:
       qkv_flat = rearrange(qkv, 'b s ... -> (b s) ...')
       if seqlens is None:
@@ -315,7 +338,9 @@ class DDiTBlock(nn.Module):
       q = q.transpose(1, 2)
       k = k.transpose(1, 2)
       v = v.transpose(1, 2)
-      x = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+      # TODO: This attention masking method won't work with flash attention due to API differences
+      attn_mask = attention_mask.bool()[:, None, None, :] # Get the attention mask set up to broadcast over the input
+      x = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
       x = rearrange(x.transpose(1, 2), 'b s h d -> b s (h d)')
 
     x = bias_dropout_scale_fn(self.attn_out(x),
@@ -356,7 +381,7 @@ class DDitFinalLayer(nn.Module):
     self.adaLN_modulation.bias.data.zero_()
 
   def forward(self, x, c):
-    shift, scale = self.adaLN_modulation(c)[:, None].chunk(2, dim=2)
+    shift, scale = self.adaLN_modulation(c).chunk(2, dim=2)
     x = modulate_fused(self.norm_final(x), shift, scale)
     x = self.linear(x)
     return x
@@ -367,6 +392,7 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
     super().__init__()
     self.config = config
     self.vocab_size = vocab_size
+    self.corrupt_dims = config.model.corrupt_dims 
 
     self.vocab_embed = EmbeddingLayer(config.model.hidden_size,
                                       vocab_size)
@@ -388,15 +414,43 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
       config.model.cond_dim)
     self.scale_by_sigma = config.model.scale_by_sigma
 
+    # Per-position category restriction: at each position, only logits for
+    # vocab ids in the input token's category survive. (For use see
+    # id_categories in the forward pass).
+    # register_buffer: attach a non-learnable tensor that follows .to(device)
+    # with the module; persistent=False keeps it out of state_dict since the
+    # table is rebuilt from the tokenizer on every __init__.
+    self.register_buffer('id_categories',
+                         build_category_table(vocab_size),
+                         persistent=False)
+
+
   def _get_bias_dropout_scale(self):
     if self.training:
       return bias_dropout_add_scale_fused_train
     else:
       return bias_dropout_add_scale_fused_inference
 
-  def forward(self, indices, sigma):
+  def forward(self, indices, sigma, attention_mask, prediction_mask = None):
     x = self.vocab_embed(indices)
-    c = F.silu(self.sigma_map(sigma))
+    B = sigma.shape[0]
+    sigma = sigma.reshape(B, self.corrupt_dims)                            # [B, corrupt_dims]
+    # prepend a zero PAD slot internally so callers don't have to construct one.
+    # Caller-facing sigma stays [B, corrupt_dims]; PAD-position conditioning is silu(TE(0)).
+    pad_slot = torch.zeros(B, 1, device=sigma.device, dtype=sigma.dtype)
+    sigma = torch.cat([pad_slot, sigma], dim=1)                            # [B, corrupt_dims + 1]
+    c_per_cat = self.sigma_map(sigma.reshape(-1))                          # [B*(corrupt_dims+1), cond_dim]
+    c_per_cat = F.silu(c_per_cat).reshape(B, self.corrupt_dims + 1, -1)    # +1 internal slot for PAD
+
+    # get catagory of each token, then clamp into at most corruption dimensions. Ie. if corrupt_dims = 1, then we don't want 4 catagories, we want 1.
+    # clamp upper bound is self.corrupt_dims (largest valid slot index) instead of
+    # corrupt_dims - 1, because slot 0 is PAD and the K user slots live at indices 1..K.
+    # corrupt_dims=1: PAD->0, every real category->1 (the single user-controlled slot).
+    # corrupt_dims=4: PAD->0, pitch->1, vel->2, dur->3, ts->4 (no-op clamp; id_categories is already in 0..4).
+    cats = self.id_categories[indices].clamp(max=self.corrupt_dims)        # [B, S]
+    batch_idx = torch.arange(B, device=indices.device).unsqueeze(-1)       # [B, 1]
+    # Grab the correct c_embedding for each position's catagory to get the right embedding for each position in the sequence.
+    c = c_per_cat[batch_idx, cats]                                         # [B, S, cond_dim]
 
     rotary_cos_sin = self.rotary_emb(x)
 
@@ -405,8 +459,39 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
     # Restore on Ampere+ hardware.
     # with torch.amp.autocast('cuda', dtype=torch.bfloat16):
     for i in range(len(self.blocks)):
-      x = self.blocks[i](x, rotary_cos_sin, c, seqlens=None)
+      x = self.blocks[i](x, rotary_cos_sin, c, attention_mask, seqlens=None)
     x = self.output_layer(x, c)
 
+
+    # Restrict each position to its input token's category. Relies on the
+    # corruptor preserving category (category-specific MASK tokens) so the
+    # category is recoverable from `indices`.
+
+    # Get category for each id in the sequeence
+    categories = self.id_categories[indices]                              # [B, S]
+    # allow = False along vocab dimension where the vocab token catagory != sequence token catagory
+    # In other words, True where the candidate vocab id's category matches the input position's category
+    allow = categories.unsqueeze(-1) == self.id_categories.view(1, 1, -1)  # [B, S, V]
+    # Put -inf wherever allow = False
+    # This means -inf replaces all predictions in wrong catagories
+    x = x.masked_fill(~allow, float('-inf'))
+
+    # For absorbing state, we only want to predict masked positions, so we need to prevent
+    # other predictions
+
+    # For every position where prediction_mask = 0, set all cells in the voccab dimension of x
+    # equal to -inf except for the token indicated by the input (indices). After softmax this
+    # yields a one-hot at indices[b, s] (zero cross-entropy when target == input).
+    if prediction_mask is not None:
+      # True for positions where prediction mask == 0
+      copy_through = (prediction_mask == 0).unsqueeze(-1)                          # [B, S, 1]
+      # All vocab indices
+      v_range      = torch.arange(self.vocab_size, device=x.device).view(1, 1, -1) # [1, 1, V]
+      # True at every (b, s, v) where v is not the input token at that position
+      not_input    = v_range != indices.unsqueeze(-1)                              # [B, S, V]
+      # If we are copying the token through and the position in the vocab is different from the
+      # input token we want to copy through, then replace it with -inf
+      x = x.masked_fill(copy_through & not_input, float('-inf'))
+
     return x
-    
+

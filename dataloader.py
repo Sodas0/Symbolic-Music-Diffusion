@@ -51,19 +51,48 @@ class SymbolicMusicDataset(Dataset):
         return {'input_ids': ids, 'attention_mask': attention_mask}
 
 
+class SymbolicMusicDataloader(DataLoader):
+    """
+    Thin DataLoader wrapper that applies `corruptor` to each batch before
+    yielding it. All other DataLoader kwargs (batch_size, shuffle, num_workers,
+    pin_memory, drop_last, collate_fn, ...) pass through to the parent.
+    """
+
+    def __init__(self, *args, corruptor, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.corruptor = corruptor
+
+    def __iter__(self):
+        for batch in super().__iter__():
+            corrupt_ids, abs_delta_sums, t_vals = self.corruptor(
+                batch['input_ids'], batch['attention_mask']
+            )
+            yield {
+                **batch,
+                'corrupt_ids':    corrupt_ids,
+                'abs_delta_sums': abs_delta_sums,
+                't_vals':    t_vals,
+            }
+
+
 # ---------------------------------------------------------------------------
 # Smoke test
 # ---------------------------------------------------------------------------
 if __name__ == '__main__':
+    import corruptors
+
     # point at your actual data root
     dataset = SymbolicMusicDataset("./data/textro/test")
-    loader = DataLoader(
+    loader = SymbolicMusicDataloader(
         dataset,
-        batch_size=100,
+        batch_size=1,
         shuffle=True,
         num_workers=0,
         drop_last=False, # Use for train not otherwise
         pin_memory=torch.cuda.is_available(),
+        corruptor=corruptors.DiscreteGaussianCorruption,
     )
     batch = next(iter(loader))
-    print(batch['input_ids'].shape, batch['attention_mask'].shape)
+    print(batch['input_ids'].shape,    batch['attention_mask'].shape)
+    print(batch['corrupt_ids'].shape,  batch['t_val'].shape)
+    print(batch['t_vals'])

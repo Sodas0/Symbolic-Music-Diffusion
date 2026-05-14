@@ -17,8 +17,6 @@ import torch
 # Vocabulary
 # ---------------------------------------------------------------------------
 PAD_TOKEN  = '<EOS>'
-MASK_TOKENS = ['<pMASK>', '<vMASK>', '<dMASK>', '<tMASK>'] # We use a different mask for each note attribute
-
 
 # stoi / itos. Conventional order:
 #   index 0       -> PAD
@@ -31,11 +29,11 @@ TIME_BINS = np.concatenate([ # duration and time-shift bins
     np.linspace(5.0, 20.0, 16),    # Long:   16 tokens, 1 s step
 ])
 PITCH_BINS      = [p for p in range(128)]
-VELOCITY_BINS   = [p for p in range(128)]
+VELOCITY_BINS   = [v for v in range(128)]
 
 PAD_ID      = 0
-MASK_IDs    = [i+1 for i in range(len(MASK_TOKENS))]
-VOCAB_SIZE  = 1 + len(MASK_IDs) + 2*len(TIME_BINS) + len(PITCH_BINS) + len(VELOCITY_BINS)
+MASK_IDs    = []
+VOCAB_SIZE  = 2*len(TIME_BINS) + len(PITCH_BINS) + len(VELOCITY_BINS) + 1 + 4 # 1 for pad 4 for masks
 
 
 stoi: dict[str, int] = {}
@@ -45,38 +43,53 @@ itos: dict[int, str] = {}
 reserved = 0
 stoi[PAD_TOKEN] = PAD_ID
 itos[PAD_ID] = PAD_TOKEN
+reserved += 1
 
-for i in range(len(MASK_TOKENS)):
-    stoi[MASK_TOKENS[i]] = MASK_IDs[i]
-    itos[MASK_IDs[i]] = MASK_TOKENS[i]
-reserved += 1 + len(MASK_TOKENS)
-
-# Add pitch and velocity values (happens to work nicely since both have same number of elements)
-num_pitch_vel_vals = len(PITCH_BINS) if len(PITCH_BINS) == len(VELOCITY_BINS) else "Error"
-for i in range(num_pitch_vel_vals):
-    pitch_idx = reserved + i
-    stoi[f"PITCH_{PITCH_BINS[i]}"] = pitch_idx # don't really need to index into PITCH_BINS here, done for clarity
+PITCH_IDS_START = reserved
+stoi["<pMASK>"] = PITCH_IDS_START # add the pitch mask token at the start of the pitch vocab partition
+itos[PITCH_IDS_START] = "<pMASK>"
+MASK_IDs.append(PITCH_IDS_START)
+for i in range(len(PITCH_BINS)):
+    pitch_idx = reserved + i + 1 # +1 for mask
+    stoi[f"PITCH_{PITCH_BINS[i]}"] = pitch_idx
     itos[pitch_idx] = f"PITCH_{PITCH_BINS[i]}"
+reserved += len(PITCH_BINS) + 1 
 
-    vel_idx = reserved + len(PITCH_BINS) + i
+VELOCITY_IDS_START = reserved
+stoi["<vMASK>"] = VELOCITY_IDS_START
+itos[VELOCITY_IDS_START] = "<vMASK>"
+MASK_IDs.append(VELOCITY_IDS_START)
+for i in range(len(VELOCITY_BINS)):
+    vel_idx = reserved + i + 1
     stoi[f"VELOCITY_{VELOCITY_BINS[i]}"] = vel_idx
     itos[vel_idx] = f"VELOCITY_{VELOCITY_BINS[i]}"
+reserved += len(VELOCITY_BINS) + 1
 
-reserved += len(PITCH_BINS) + len(VELOCITY_BINS)
-
-num_time_vals = len(TIME_BINS)
+DURATION_IDS_START = reserved
+stoi["<dMASK>"] = DURATION_IDS_START
+itos[DURATION_IDS_START] = "<dMASK>"
+MASK_IDs.append(DURATION_IDS_START)
 for i in range(len(TIME_BINS)):
-    duration_val = TIME_BINS[i]
-    duration_idx = reserved + i
+    duration_idx = reserved + i + 1
     stoi[f"DURATION_{i}"] = duration_idx
     itos[duration_idx] = f"DURATION_{i}"
+reserved += len(TIME_BINS) + 1
 
-    time_shift_val = TIME_BINS[i]
-    time_shift_idx = reserved + len(TIME_BINS) + i
+TIME_SHIFT_IDS_START = reserved
+stoi["<tMASK>"] = TIME_SHIFT_IDS_START
+itos[TIME_SHIFT_IDS_START] = "<tMASK>"
+MASK_IDs.append(TIME_SHIFT_IDS_START)
+for i in range(len(TIME_BINS)):
+    time_shift_idx = reserved + i + 1
     stoi[f"TIME_SHIFT_{i}"] = time_shift_idx
     itos[time_shift_idx] = f"TIME_SHIFT_{i}"
+reserved += len(TIME_BINS) + 1
 
-print(len(stoi))
+
+# print(len(stoi))
+# print(f"{PITCH_IDS_START}: {itos[PITCH_IDS_START]}. One after: {itos[PITCH_IDS_START+1]}")
+# print(f"{DURATION_IDS_START}: {itos[DURATION_IDS_START]}. One after: {itos[DURATION_IDS_START+1]}")
+
 
 # ---------------------------------------------------------------------------
 # Encode / decode
@@ -123,7 +136,7 @@ if __name__ == '__main__':
     # TODO: point at a real token-text file
     sample_path = Path('./data/textro/train').glob('*.txt').__next__()
     ids = tokenize(sample_path, seq_len=1024)
-    print(f'>> vocab size: {VOCAB_SIZE}  (PAD={PAD_ID}, MASK={MASK_IDs})')
+    print(f'>> vocab size: {VOCAB_SIZE}  (PAD={PAD_ID})  MASK={MASK_IDs}')
     print(f'>> ids:        {tuple(ids.shape)}  dtype={ids.dtype}')
     print(f'>> first 16:   {ids[:16].tolist()}')
     print(ids)
