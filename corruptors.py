@@ -7,10 +7,8 @@ from torch.utils.data import DataLoader, Dataset
 
 
 
-def MaskingCorruption(batch, attention_masks, mask_ids, pad_id):
+def MaskingCorruption(batch, attention_masks, mask_ids, pad_id, corruption_amounts):
     batch_size = batch.shape[0]
-
-    corruption_amounts = torch.rand(batch_size, device=batch.device)
 
     token_count = attention_masks.sum(dim = 1)
 
@@ -169,7 +167,26 @@ if __name__ == "__main__":
     print(batch['input_ids'], batch['attention_mask'].shape)
     print(batch['input_ids'].shape, batch['attention_mask'].shape)
 
-    print(MaskingCorruption(batch['input_ids'], batch['attention_mask'], tokenizer.MASK_IDs, tokenizer.PAD_ID))
+    # ----- MaskingCorruption smoke test ------------------------------
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    input_ids = batch["input_ids"].to(device)
+    attention_mask = batch["attention_mask"].to(device)
+    batch_size = input_ids.shape[0]
+    token_counts = attention_mask.sum(dim=1)
+
+    print(f"\nMaskingCorruption smoke test (device={device})")
+    for amount in [0.0, 0.5, 1.0]:
+        amounts = torch.full((batch_size,), amount, device=device)
+        corrupt_batch, corruption_mask = MaskingCorruption(
+            input_ids, attention_mask, tokenizer.MASK_IDs, tokenizer.PAD_ID, amounts
+        )
+        print(f"\n  corruption_amount={amount:.1f}")
+        print(f"  {'sample':>6}  {'real_tokens':>11}  {'expected_masked':>15}  {'actual_masked':>13}  {'match':>5}  {'pad_preserved':>13}")
+        for i in range(batch_size):
+            expected = int(torch.ceil(amounts[i] * token_counts[i].float()).item())
+            actual = int(corruption_mask[i].sum().item())
+            pad_ok = torch.equal(corrupt_batch[i][attention_mask[i] == 0], input_ids[i][attention_mask[i] == 0])
+            print(f"  {i:>6}  {int(token_counts[i]):>11}  {expected:>15}  {actual:>13}  {str(expected == actual):>5}  {str(pad_ok):>13}")
 
     # ----- DiscreteGaussianCorruption smoke test ------------------------------
     device = "cuda" if torch.cuda.is_available() else "cpu"
