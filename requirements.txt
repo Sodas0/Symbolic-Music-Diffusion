@@ -1,0 +1,24 @@
+# Python dependencies for the top-level .py files and data/*.py files
+# of the Symbolic-Music-Diffusion repo.
+#
+# PyTorch is installed separately via conda (CUDA 12.1 build) by setup_env.sh,
+# so it is intentionally NOT listed here.
+#
+# flash_attn is also installed separately by setup_env.sh because it must be
+# built against the already-installed torch and needs --no-build-isolation.
+
+# --- core numerical / ML ----------------------------------------------------
+numpy
+scipy
+einops
+
+# --- audio / MIDI -----------------------------------------------------------
+librosa
+pretty_midi
+
+# --- utilities --------------------------------------------------------------
+tqdm
+
+# --- optional, used only by model_comp.py (stubbed if missing, but cheap) ---
+omegaconf
+huggingface_hub

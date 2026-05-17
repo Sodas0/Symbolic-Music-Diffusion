@@ -14,6 +14,7 @@ import corruptors
 @dataclass
 class TrainConfig:
   epochs: int = 128
+  batch_size: int = 32
   lr: float = 3e-3
   beta1: float = 0.9
   beta2: float = 0.999
@@ -22,6 +23,22 @@ class TrainConfig:
   sampling_eps: float = 1e-3
   antithetic_sampling: bool = True # Ensures that each batch has a good distribution over samples with different amounts of corruption
   time_conditioning: bool = True
+  # ---- Memory / throughput knobs -----------------------------------------
+  # Gradient accumulation: run `accum_steps` micro-batches of size `batch_size`,
+  # summing their gradients, and only step the optimizer once. This simulates
+  # an effective batch of `batch_size * accum_steps` without the memory cost
+  # of that batch. Set accum_steps=1 to disable (original behavior).
+  accum_steps: int = 16
+  # AMP (Automatic Mixed Precision): run matmuls/linears in bf16 (half the bytes,
+  # 2-4x faster on Ampere+) while keeping numerically sensitive ops (norms, loss
+  # accumulation) in fp32. Auto-falls back to fp32 on CPU or pre-Ampere GPUs.
+  # bf16 has fp32's exponent range, so no GradScaler is needed (unlike fp16).
+  use_amp: bool = True
+  # Gradient checkpointing: don't cache transformer block activations during forward;
+  # recompute them during backward. Massive activation-memory savings (~O(n_blocks) ->
+  # ~O(1)) at the cost of one extra forward pass per step (~+33% wall time).
+  gradient_checkpointing: bool = True
+  # ------------------------------------------------------------------------
   # staticmethod prevents Python's descriptor protocol from turning class-attribute functions into
   # bound methods. Without it, `train_config.corruptor` evaluates to a method bound to train_config,
   # so callers get train_config silently injected as a hidden first argument.
@@ -42,6 +59,34 @@ def main(train_config, model_config, model_size):
   model = model_lib.DIT(SimpleNamespace(model=model_config), vocab_size)
   model = model.to(device)
 
+  # ---- Gradient checkpointing ---------------------------------------------
+  # Tell the DIT to wrap each transformer block call in torch.utils.checkpoint,
+  # which discards block activations after forward and recomputes them on
+  # backward. Only takes effect while model.training is True.
+  model.gradient_checkpointing = train_config.gradient_checkpointing
+  if train_config.gradient_checkpointing:
+    print(">> Gradient checkpointing: ON  (recomputes block forwards on backward; ~+33% time, big memory win)")
+
+  # ---- AMP setup ----------------------------------------------------------
+  # Use bf16 autocast only if (a) the user asked for it, (b) we're on CUDA, and
+  # (c) the GPU actually supports bf16 (Ampere/sm_80 and newer). bf16 doesn't
+  # underflow gradients the way fp16 does, so we skip torch.amp.GradScaler.
+  use_amp = (
+      train_config.use_amp
+      and device.type == 'cuda'
+      and torch.cuda.is_bf16_supported()
+  )
+  amp_dtype = torch.bfloat16 if use_amp else torch.float32
+  if use_amp:
+    print(">> AMP: ON  (bf16 autocast — matmuls run in bf16, sensitive ops stay fp32)")
+  else:
+    print(">> AMP: OFF (fp32 throughout — CPU, pre-Ampere GPU, or disabled by config)")
+
+  # ---- Effective batch report --------------------------------------------
+  eff_bs = train_config.batch_size * train_config.accum_steps
+  print(f">> batch_size={train_config.batch_size}  accum_steps={train_config.accum_steps}  "
+        f"effective_batch={eff_bs}")
+
   train_set = "./data/textro/train"
   validation_set = "./data/textro/validation"
 
@@ -50,9 +95,9 @@ def main(train_config, model_config, model_size):
 
   train_loader = dataloader.SymbolicMusicDataloader(
         train_dataset,
-        batch_size=128, # TODO: Change when done testing
+        batch_size=train_config.batch_size, 
         shuffle=True,
-        num_workers=4, # TODO: Change when done testing
+        num_workers=4, 
         drop_last=True, # Use for train not otherwise
         pin_memory=torch.cuda.is_available(),
         corruptor=train_config.corruptor,
@@ -60,9 +105,9 @@ def main(train_config, model_config, model_size):
 
   val_loader = dataloader.SymbolicMusicDataloader(
         val_dataset,
-        batch_size=128, # TODO: Change when done testing
+        batch_size=train_config.batch_size,
         shuffle=False,
-        num_workers=4, # TODO: Change when done testing
+        num_workers=4, 
         drop_last=False, # Use for train not otherwise
         pin_memory=torch.cuda.is_available(),
         corruptor=train_config.corruptor,
@@ -82,6 +127,10 @@ def main(train_config, model_config, model_size):
   for epoch in range(train_config.epochs):
     model.train()
     epoch_loss, epoch_tokens = 0.0, 0
+    # We zero grads once before the accumulation window opens, then again after every
+    # optimizer.step(); during the window, .backward() *adds* to existing gradients.
+    optimizer.zero_grad()
+    n_micro = 0  # number of micro-batches seen this epoch; drives the accum window
     for batch in train_loader:
 
       x         = batch["corrupt_ids"].to(device)
@@ -89,37 +138,61 @@ def main(train_config, model_config, model_size):
       attn_mask = batch["attention_mask"].to(device)
       t_vals    = batch["t_vals"].to(device)
 
-      # For absorbing state prediction_mask should be 1 on masked tokens and 0 elsewhere.
-      # Gaussian corruption perturbs every non-PAD position, so score everything and pass prediction_mask=None.
-      # If removing catagory-specific corruption values, then t_vals should have dimension 1 and the model config needs to be adjusted to reflect that
-      logits = model(indices=x, sigma=t_vals, attention_mask=attn_mask, prediction_mask=None)
+      # AMP: under this context, eligible ops (Linear / matmul / SDPA / GELU / ...) run
+      # in bf16 and produce bf16 activations -- about half the memory and noticeably
+      # faster on Ampere+ tensor cores. Loss accumulation and the LayerNorm/rotary
+      # blocks inside model.py keep their own `enabled=False` scopes so they stay fp32.
+      with torch.amp.autocast(device_type='cuda', dtype=amp_dtype, enabled=use_amp):
+        # For absorbing state prediction_mask should be 1 on masked tokens and 0 elsewhere.
+        # Gaussian corruption perturbs every non-PAD position, so score everything and pass prediction_mask=None.
+        # If removing catagory-specific corruption values, then t_vals should have dimension 1 and the model config needs to be adjusted to reflect that
+        logits = model(indices=x, sigma=t_vals, attention_mask=attn_mask, prediction_mask=None)
 
-      # Cross-entropy at every (b, s); reduction='none' so we can mask PAD before averaging.
-      # The model's wrong-category logits are -inf so they vanish in softmax; PAD positions get a
-      # one-hot at PAD_ID and naturally contribute zero CE, but we still mask to make "loss per
-      # real token" the reported number rather than "loss averaged over the padded grid."
-      B, S, V = logits.shape
-      loss_per_pos = F.cross_entropy(
-          logits.reshape(-1, V),
-          y.reshape(-1),
-          reduction='none',
-      ).reshape(B, S)
-      n_tokens = attn_mask.sum().clamp(min=1)
-      loss = (loss_per_pos * attn_mask).sum() / n_tokens
+        # Cross-entropy at every (b, s); reduction='none' so we can mask PAD before averaging.
+        # The model's wrong-category logits are -inf so they vanish in softmax; PAD positions get a
+        # one-hot at PAD_ID and naturally contribute zero CE, but we still mask to make "loss per
+        # real token" the reported number rather than "loss averaged over the padded grid."
+        B, S, V = logits.shape
+        loss_per_pos = F.cross_entropy(
+            logits.reshape(-1, V),
+            y.reshape(-1),
+            reduction='none',
+        ).reshape(B, S)
+        n_tokens = attn_mask.sum().clamp(min=1)
+        loss = (loss_per_pos * attn_mask).sum() / n_tokens
 
-      optimizer.zero_grad()
-      loss.backward()
-      optimizer.step()
+      # Gradient accumulation: dividing by accum_steps makes the *sum* of the per-microbatch
+      # gradients match (approximately) the gradient of one big batch of size
+      # batch_size*accum_steps. The approximation is exact when every micro-batch has the
+      # same number of real (non-PAD) tokens, which holds here because seq_len is fixed and
+      # the train loader uses drop_last=True.
+      (loss / train_config.accum_steps).backward()
 
       epoch_loss   += loss.item() * n_tokens.item()
       epoch_tokens += n_tokens.item()
+      n_micro += 1
+
+      # Step + zero only once per `accum_steps` micro-batches. Until then the gradients
+      # for each micro-batch accumulate inside the .grad tensors.
+      if n_micro % train_config.accum_steps == 0:
+        optimizer.step()
+        optimizer.zero_grad()
+
+    # End-of-epoch flush: if the epoch ended part-way through an accumulation window
+    # (e.g. accum_steps doesn't evenly divide the number of batches), step on the partial
+    # window so those gradients aren't silently discarded going into the next epoch.
+    if n_micro % train_config.accum_steps != 0:
+      optimizer.step()
+      optimizer.zero_grad()
 
     train_loss = epoch_loss / max(epoch_tokens, 1)
 
     # Validation: same loss, no grad, model.eval() for dropout off.
+    # Also run under autocast so val numerics match training and we get the speed/memory win.
+    # (Gradient checkpointing is automatically inert here because it gates on `self.training`.)
     model.eval()
     val_loss_sum, val_tokens = 0.0, 0
-    with torch.no_grad():
+    with torch.no_grad(), torch.amp.autocast(device_type='cuda', dtype=amp_dtype, enabled=use_amp):
       for batch in val_loader:
         x         = batch["corrupt_ids"].to(device)
         y         = batch["input_ids"].to(device)
@@ -150,7 +223,7 @@ def main(train_config, model_config, model_size):
       
 if __name__ == '__main__':
 
-  MODEL_SIZE = 'micro' # micro for testing
+  MODEL_SIZE = 'tiny'
   train_config = TrainConfig()
 
   model_config = None

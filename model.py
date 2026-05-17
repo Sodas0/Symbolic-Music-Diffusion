@@ -27,6 +27,7 @@ except ImportError:
   _HAS_FLASH_ATTN = False
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint  # needed for gradient-checkpointing path in DIT.forward
 from einops import rearrange
 
 import tokenizer
@@ -53,6 +54,11 @@ class ModelConfig:
   corrupt_dims: int = 4
 
 
+#Params:
+# micro = 572,761
+# tiny = 29,031,641
+# small = 93,107,673
+# medium = 322,467,545
 PRESETS = {
   'micro':  ModelConfig(hidden_size=64,   cond_dim=32,  length=256,  n_blocks=8,  n_heads=4),
   'tiny':   ModelConfig(hidden_size=512,  cond_dim=128, length=1024, n_blocks=8,  n_heads=8),
@@ -424,6 +430,15 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
                          build_category_table(vocab_size),
                          persistent=False)
 
+    # Gradient checkpointing toggle. When True (and the module is in train mode),
+    # DIT.forward wraps each DDiTBlock call in torch.utils.checkpoint, which
+    # discards the block's internal activations after forward and re-runs the
+    # block during backward to recompute them. Activation memory drops from
+    # roughly O(n_blocks) to roughly O(1); cost is one extra forward pass per
+    # training step (~+33% wall time). The trainer flips this on by setting
+    # `model.gradient_checkpointing = True` after construction.
+    self.gradient_checkpointing = False
+
 
   def _get_bias_dropout_scale(self):
     if self.training:
@@ -454,12 +469,28 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
 
     rotary_cos_sin = self.rotary_emb(x)
 
-    # Pascal GPUs (GTX 1080 / 1080 Ti, sm_61) have no native bf16 and crippled
-    # fp16 throughput (1:64 of fp32). Disable the bf16 autocast and run fp32.
-    # Restore on Ampere+ hardware.
-    # with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+    # AMP note: there is intentionally NO inner autocast context here. The trainer
+    # opens an outer `torch.amp.autocast('cuda', dtype=torch.bfloat16)` around the
+    # whole forward pass when AMP is enabled. The `enabled=False` autocast scopes
+    # inside LayerNorm.forward (line ~219) and apply_rotary_pos_emb (line ~317)
+    # still locally force fp32 even under that outer context, which is what we want
+    # for those numerically-sensitive ops. On hardware without bf16 (Pascal etc.)
+    # the trainer simply leaves autocast disabled and everything runs fp32.
     for i in range(len(self.blocks)):
-      x = self.blocks[i](x, rotary_cos_sin, c, attention_mask, seqlens=None)
+      if self.gradient_checkpointing and self.training:
+        # Gradient checkpointing: don't keep this block's intermediate activations
+        # around for backward. Instead, save only the inputs to the block and let
+        # autograd re-run the block's forward pass when backward gets here. Saves
+        # a lot of activation memory at the cost of one extra forward per step.
+        # use_reentrant=False is the modern API: it integrates cleanly with autograd
+        # graph tracking, supports tuple inputs (rotary_cos_sin is a (cos, sin)
+        # tuple), and doesn't require special handling for non-tensor kwargs.
+        x = torch.utils.checkpoint.checkpoint(
+            self.blocks[i], x, rotary_cos_sin, c, attention_mask,
+            use_reentrant=False,
+        )
+      else:
+        x = self.blocks[i](x, rotary_cos_sin, c, attention_mask, seqlens=None)
     x = self.output_layer(x, c)
 
 
