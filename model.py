@@ -299,16 +299,14 @@ class DDiTBlock(nn.Module):
     self.adaLN_modulation.bias.data.zero_()
 
   def _get_bias_dropout_scale(self):
-    # TorchScript-fused kernels crash on pre-Ampere GPUs (e.g. RTX 2080 Ti /
-    # sm_75) when gradient checkpointing recomputes the block during backward.
-    # _HAS_FLASH_ATTN is already False on those GPUs, so reuse that flag to
-    # fall back to the plain-Python equivalent which is safe everywhere.
-    if not _HAS_FLASH_ATTN:
-      return get_bias_dropout_add_scale(self.training)
-    if self.training:
-      return bias_dropout_add_scale_fused_train
-    else:
-      return bias_dropout_add_scale_fused_inference
+    # The JIT-scripted fused variants (bias_dropout_add_scale_fused_train/_inference)
+    # interact badly with torch.utils.checkpoint + autocast: on the recompute pass,
+    # the outer autocast/RNG context isn't propagated into the TorchScript runtime,
+    # which surfaces as a "TorchScript interpreter" RuntimeError during backward.
+    # The plain-Python closure from get_bias_dropout_add_scale inherits the outer
+    # autocast context cleanly. The perf cost is negligible -- these are tiny
+    # pointwise ops, not the compute bottleneck.
+    return get_bias_dropout_add_scale(self.training)
 
   def forward(self, x, rotary_cos_sin, c, attention_mask, seqlens=None):
     batch_size, seq_len = x.shape[0], x.shape[1]
