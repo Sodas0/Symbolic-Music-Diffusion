@@ -22,6 +22,15 @@ import tokenizer
 import dataloader
 import corruptors
 
+try:
+    import wandb
+    _WANDB_AVAILABLE = True
+except ImportError:
+    _WANDB_AVAILABLE = False
+
+WANDB_PROJECT = "symbolic-music-diffusion"
+WANDB_ENTITY  = "symbolic_music_diffusion"
+
 
 # ---------------------------------------------------------------------------
 # Semantic value helpers
@@ -300,12 +309,36 @@ def main() -> None:
         help='Optional fixed seed. If given, run i uses seed+i so results are '
              'reproducible. If omitted, corruption is random each run.',
     )
+    parser.add_argument(
+        '--wandb', action='store_true', default=False,
+        help='Log evaluation results to wandb (uses WANDB_PROJECT/WANDB_ENTITY in test.py).',
+    )
     args = parser.parse_args()
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f">> Device: {device}")
     if device.type == 'cuda':
         print(f">> GPU:    {torch.cuda.get_device_name(0)}")
+
+    log = args.wandb and _WANDB_AVAILABLE
+    if args.wandb and not _WANDB_AVAILABLE:
+        print(">> wandb not installed — skipping logging. Run: pip install wandb")
+    if log:
+        ckpt_name = Path(args.checkpoint).stem
+        wandb.init(
+            project = WANDB_PROJECT,
+            entity  = WANDB_ENTITY,
+            name    = f"eval_{args.model_size}_{ckpt_name}",
+            config  = {
+                "checkpoint":  args.checkpoint,
+                "model_size":  args.model_size,
+                "test_dir":    args.test_dir,
+                "batch_size":  args.batch_size,
+                "runs":        args.runs,
+                "seed":        args.seed,
+            },
+        )
+        print(f">> wandb: {wandb.run.url}")
 
     model_config = model_lib.PRESETS[args.model_size]
     dit = model_lib.DIT(SimpleNamespace(model=model_config), tokenizer.VOCAB_SIZE)
@@ -334,9 +367,31 @@ def main() -> None:
         )
         all_results.append(results)
         print_results(results, run_label=f"run {i + 1}/{args.runs}")
+        if log:
+            flat = {}
+            for subset in ('all', 'changed'):
+                for attr_name in ('pitch', 'velocity', 'duration', 'time_shift'):
+                    s = results[subset][attr_name]
+                    flat[f"run{i+1}/{subset}/{attr_name}/mean_dist"] = s['mean_dist']
+                    flat[f"run{i+1}/{subset}/{attr_name}/accuracy"]  = s['accuracy']
+            wandb.log(flat)
 
     if args.runs > 1:
         print_aggregated(all_results)
+        if log:
+            agg = {}
+            for subset in ('all', 'changed'):
+                for attr_name in ('pitch', 'velocity', 'duration', 'time_shift'):
+                    dists = [r[subset][attr_name]['mean_dist'] for r in all_results]
+                    accs  = [r[subset][attr_name]['accuracy']  for r in all_results]
+                    agg[f"agg/{subset}/{attr_name}/mean_dist_mean"] = float(np.mean(dists))
+                    agg[f"agg/{subset}/{attr_name}/mean_dist_std"]  = float(np.std(dists))
+                    agg[f"agg/{subset}/{attr_name}/accuracy_mean"]  = float(np.mean(accs))
+                    agg[f"agg/{subset}/{attr_name}/accuracy_std"]   = float(np.std(accs))
+            wandb.log(agg)
+
+    if log:
+        wandb.finish()
 
 
 if __name__ == '__main__':

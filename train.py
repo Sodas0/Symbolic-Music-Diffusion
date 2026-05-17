@@ -11,6 +11,19 @@ import tokenizer
 import dataloader
 import corruptors
 
+try:
+  import wandb
+  _WANDB_AVAILABLE = True
+except ImportError:
+  _WANDB_AVAILABLE = False
+
+# ---------------------------------------------------------------------------
+# Wandb config — fill these in before running
+# ---------------------------------------------------------------------------
+WANDB_PROJECT = "symbolic-music-diffusion"
+WANDB_ENTITY  = "symbolic_music_diffusion"
+USE_WANDB     = True               # set False to disable logging entirely
+
 @dataclass
 class TrainConfig:
   epochs: int = 128
@@ -51,6 +64,35 @@ def main(train_config, model_config, model_size):
     print(f'>> Loading model to GPU: {torch.cuda.get_device_name(0)}')
   else:
     print('>> CUDA not available — loading model to CPU (training will be slow)')
+
+  # ---- Wandb init ----------------------------------------------------------
+  log = USE_WANDB and _WANDB_AVAILABLE
+  if log:
+    wandb.init(
+      project = WANDB_PROJECT,
+      entity  = WANDB_ENTITY,
+      name    = f"{model_size}_{train_config.corruptor.__name__}",
+      config  = {
+        "model_size":    model_size,
+        "corruptor":     train_config.corruptor.__name__,
+        "hidden_size":   model_config.hidden_size,
+        "n_blocks":      model_config.n_blocks,
+        "n_heads":       model_config.n_heads,
+        "corrupt_dims":  model_config.corrupt_dims,
+        "epochs":        train_config.epochs,
+        "batch_size":    train_config.batch_size,
+        "accum_steps":   train_config.accum_steps,
+        "effective_batch": train_config.batch_size * train_config.accum_steps,
+        "lr":            train_config.lr,
+        "weight_decay":  train_config.weight_decay,
+        "use_amp":       train_config.use_amp,
+        "gradient_checkpointing": train_config.gradient_checkpointing,
+        "vocab_size":    tokenizer.VOCAB_SIZE,
+      },
+    )
+    print(f">> wandb: {wandb.run.url}")
+  elif USE_WANDB and not _WANDB_AVAILABLE:
+    print(">> wandb not installed — skipping logging. Run: pip install wandb")
   
   vocab_size = dataloader.VOCAB_SIZE
 
@@ -124,6 +166,7 @@ def main(train_config, model_config, model_size):
     )
 
   print("Training...")
+  global_step = 0  # counts optimizer steps (not micro-batches)
   for epoch in range(train_config.epochs):
     model.train()
     epoch_loss, epoch_tokens = 0.0, 0
@@ -177,6 +220,7 @@ def main(train_config, model_config, model_size):
       if n_micro % train_config.accum_steps == 0:
         optimizer.step()
         optimizer.zero_grad()
+        global_step += 1
 
     # End-of-epoch flush: if the epoch ended part-way through an accumulation window
     # (e.g. accum_steps doesn't evenly divide the number of batches), step on the partial
@@ -212,6 +256,14 @@ def main(train_config, model_config, model_size):
 
     val_loss = val_loss_sum / max(val_tokens, 1)
     print(f"epoch {epoch:3d}  train_loss={train_loss:.4f}  val_loss={val_loss:.4f}")
+    if log:
+      wandb.log({
+        "epoch":       epoch,
+        "train/loss":  train_loss,
+        "val/loss":    val_loss,
+        "lr":          optimizer.param_groups[0]['lr'],
+        "epoch_steps": global_step,
+      }, step=epoch)
 
     # Save model after each epoch. Path: ./saved_models/<size>/<corruptor>/DIT_epoch=N_val=L.pt
     # `train_config.corruptor.__name__` works because staticmethod unwraps to the bare function on access.
@@ -220,7 +272,10 @@ def main(train_config, model_config, model_size):
     save_path = save_dir / f"DIT_epoch={epoch}_val={val_loss:.4f}.pt"
     torch.save(model.state_dict(), save_path)
 
-      
+  if log:
+    wandb.finish()
+
+
 if __name__ == '__main__':
 
   MODEL_SIZE = 'tiny'

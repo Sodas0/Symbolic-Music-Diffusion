@@ -34,6 +34,18 @@ python test.py \
     --runs 10 \
     --seed 42
 
+--- Option 4: Log results to wandb ---
+
+python test.py \
+    --checkpoint saved_models/micro/DiscreteGaussianCorruption/DIT_epoch=33_val=3.1940.pt \
+    --model_size micro \
+    --test_dir data/textro/test \
+    --batch_size 256 \
+    --num_workers 4 \
+    --runs 10 \
+    --seed 42 \
+    --wandb
+
 ----------------------------------------------------------------
 ARGUMENTS EXPLAINED
 ----------------------------------------------------------------
@@ -62,6 +74,39 @@ ARGUMENTS EXPLAINED
                 If given (e.g. --seed 42): run i uses seed 42+i, so
                 the same 10 corruptions are applied every time the
                 command is run → fully reproducible mean ± std.
+
+--wandb         Flag to enable wandb logging.
+                Omit it (default) to skip wandb entirely.
+                When set, logs per-run and aggregate metrics to
+                WANDB_PROJECT / WANDB_ENTITY in test.py.
+                Requires: wandb login (see WANDB SETUP below).
+
+----------------------------------------------------------------
+WANDB SETUP (collaborative — all teammates share one project)
+----------------------------------------------------------------
+
+1. Each person creates a free account at https://wandb.ai
+
+2. ONE person creates a team (wandb.ai → new team → free plan).
+   Let's say the team name is "soundbendor-nlp".
+
+3. That person creates a project named "symbolic-music-diffusion"
+   inside the team (or it auto-creates on first run).
+
+4. That person invites teammates via:
+   wandb.ai → Settings → Teams → soundbendor-nlp → Members → Invite
+
+5. Each person logs in on the HPC node once:
+   conda activate mdlm
+   wandb login
+   # It will prompt: paste your API key from wandb.ai/authorize
+
+6. In BOTH train.py and test.py, change the top-level constants:
+   WANDB_ENTITY  = "soundbendor-nlp"   # your actual team name
+   WANDB_PROJECT = "symbolic-music-diffusion"  # leave as-is
+
+7. Every run from every teammate now appears in the same project.
+   You can compare runs on the wandb dashboard.
 
 ----------------------------------------------------------------
 WHAT THE OUTPUT MEANS

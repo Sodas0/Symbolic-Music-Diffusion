@@ -299,6 +299,12 @@ class DDiTBlock(nn.Module):
     self.adaLN_modulation.bias.data.zero_()
 
   def _get_bias_dropout_scale(self):
+    # TorchScript-fused kernels crash on pre-Ampere GPUs (e.g. RTX 2080 Ti /
+    # sm_75) when gradient checkpointing recomputes the block during backward.
+    # _HAS_FLASH_ATTN is already False on those GPUs, so reuse that flag to
+    # fall back to the plain-Python equivalent which is safe everywhere.
+    if not _HAS_FLASH_ATTN:
+      return get_bias_dropout_add_scale(self.training)
     if self.training:
       return bias_dropout_add_scale_fused_train
     else:
@@ -441,6 +447,8 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
 
 
   def _get_bias_dropout_scale(self):
+    if not _HAS_FLASH_ATTN:
+      return get_bias_dropout_add_scale(self.training)
     if self.training:
       return bias_dropout_add_scale_fused_train
     else:
