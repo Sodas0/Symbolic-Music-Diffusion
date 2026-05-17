@@ -445,6 +445,8 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
 
 
   def _get_bias_dropout_scale(self):
+    if not _HAS_FLASH_ATTN:
+      return get_bias_dropout_add_scale(self.training)
     if self.training:
       return bias_dropout_add_scale_fused_train
     else:
