@@ -119,12 +119,55 @@ Current model:
   `apply_rotary_pos_emb` dispatches to flash-attn or the fallback based
   on `_HAS_FLASH_ATTN`.
 
-### 1.6 Disabled bfloat16 autocast on the block loop
+### 1.6 Autocast moved out of the model (trainer-controlled)
 
-Upstream wraps the block stack in `torch.cuda.amp.autocast(dtype=torch.bfloat16)`.
-Pascal GPUs (GTX 1080 / 1080 Ti, sm_61) have no native bf16 and 1:64
-fp16 throughput, so that wrap is commented out in `DIT.forward` with a
-note to restore on Ampere+ hardware.
+Upstream wraps the block stack inside `DIT.forward` with
+`torch.cuda.amp.autocast(dtype=torch.bfloat16)`. The model owns the
+precision decision.
+
+Current model: the in-model autocast wrapper is removed entirely.
+Mixed precision is now controlled by the *trainer* (`train.py`), which
+opens an outer `torch.amp.autocast(device_type='cuda', dtype=...)`
+context around the forward+loss. The trainer auto-detects bf16 support
+via `torch.cuda.is_bf16_supported()` and falls back to fp32 on CPU or
+pre-Ampere GPUs (e.g. Pascal). bf16 has fp32's exponent range so no
+`torch.amp.GradScaler` is needed.
+
+The two `with torch.amp.autocast('cuda', enabled=False):` scopes that
+remain inside `LayerNorm.forward` and around `apply_rotary_pos_emb` are
+preserved: they locally force fp32 for those numerically-sensitive ops
+even when an outer bf16 autocast is active, which is the correct
+behavior.
+
+### 1.7 Gradient checkpointing toggle on `DIT`
+
+New `self.gradient_checkpointing` attribute on `DIT` (default `False`;
+the trainer flips it on via `model.gradient_checkpointing = True`).
+When the flag is set *and* `self.training` is `True`, the block loop in
+`DIT.forward` wraps each `DDiTBlock` call in
+`torch.utils.checkpoint.checkpoint(..., use_reentrant=False)`:
+
+```python
+if self.gradient_checkpointing and self.training:
+    x = torch.utils.checkpoint.checkpoint(
+        self.blocks[i], x, rotary_cos_sin, c, attention_mask,
+        use_reentrant=False,
+    )
+else:
+    x = self.blocks[i](x, rotary_cos_sin, c, attention_mask, seqlens=None)
+```
+
+Each block's internal activations are discarded after the forward pass
+and recomputed during backward, trading roughly +33% wall-clock per
+training step for an O(n_blocks) → O(1) reduction in activation memory.
+This is required to fit the larger presets (`small`, `medium`) on a
+single consumer GPU at the diffusion-style batch sizes the trainer
+targets. Evaluation runs (`self.training == False`) automatically skip
+the checkpoint wrap so val/test paths see no extra compute.
+
+The associated JIT-vs-plain-Python change to
+`DDiTBlock._get_bias_dropout_scale` was required to make this
+interoperate cleanly with `torch.amp.autocast`; see §3 below.
 
 ---
 
@@ -162,5 +205,20 @@ note to restore on Ampere+ hardware.
 - **Autocast API modernized.** `torch.cuda.amp.autocast(...)` →
   `torch.amp.autocast('cuda', ...)` in `LayerNorm.forward` and around the
   rotary application in `DDiTBlock.forward`. Same semantics, current API.
+
+- **`DDiTBlock._get_bias_dropout_scale` no longer returns the JIT-scripted
+  fused variants.** Upstream uses `@torch.jit.script`-decorated
+  `bias_dropout_add_scale_fused_train` / `_fused_inference`. We now return
+  the plain-Python closure from `get_bias_dropout_add_scale(self.training)`
+  instead. The two paths are mathematically identical (same underlying
+  `bias_dropout_add_scale` call, same args, same gradients) and produce
+  bit-identical outputs; the only difference is that TorchScript's fusion
+  of the bias+dropout+add+scale chain is no longer applied. Reason for
+  the swap: the JIT-scripted versions interact badly with
+  `torch.utils.checkpoint` under `torch.amp.autocast` — the recompute
+  pass on backward doesn't propagate the outer autocast/RNG context into
+  the TorchScript runtime and raises a TorchScript interpreter error.
+  The plain-Python closure inherits the outer context cleanly. Perf cost
+  is negligible (these pointwise ops aren't the bottleneck).
 
 - **Minor whitespace/comment differences.** No behavioral effect.
