@@ -7,23 +7,68 @@ from torch.utils.data import DataLoader, Dataset
 
 
 
-def MaskingCorruption(batch, attention_masks, mask_ids, pad_id):
+def MaskingCorruption(batch, attention_masks, mask_ids, pad_id, corruption_amounts):
     batch_size = batch.shape[0]
 
-    corruption_amounts = np.random.rand(batch_size)
-
+    # sum the attn mask along the sequence dimension. PAD positions are 0, real tokens are 1, so 
+    # this gives number of non PAD tokens per seq. shape: [batch_size]
     token_count = attention_masks.sum(dim = 1)
-
     num_to_corrupt = torch.ceil(corruption_amounts*token_count)
 
-    torch.stack([torch.randperm(token_count) for _ in range(batch_size)])
+    shuffled = [torch.randperm(int(token_count[i]), device=batch.device) for i in range(batch_size)]
+    num_to_corrupt = num_to_corrupt.long()
 
-    return "Not yet implimented"
+    corrupt_batch = batch.clone() # use a copy of the batch and modify selected positions in place.
+    corruption_mask = torch.zeros_like(batch, dtype=torch.bool) # Not sure if we need bool or 0/1.
+    mask_ids_tensor = torch.tensor(mask_ids, device=batch.device)
 
+    for i in range(batch_size):
+        indices = shuffled[i][:num_to_corrupt[i]]
+        attr_types = indices % 4 # 0=pitch, 1=vel, 2=duration, 3=timeshift ## Maybe need to make this more robust.
+        corrupt_batch[i, indices] = mask_ids_tensor[attr_types]
+        corruption_mask[i, indices] = True
 
-def UniformCorruption(batch):
-    None
-    #TODO
+    return corrupt_batch, corruption_mask  # return corruption mask to restrict loss to positions taht are actually masked.
+
+def UniformCorruption(batch, attention_masks, pad_id, corruption_amounts):
+    # Replaces tokens with a uniformly random token from the same attribute category
+    # (pitch stays pitch, velocity stays velocity, etc.) rather than the full vocab.
+    # This is intentional as cross-category replacement would corrupt the sequence structure.
+    # Category is determined by token value via bucketize, not by position, so it stays correct
+    # even if a sequence has malformed tokens.
+    batch_size = batch.shape[0]
+
+    token_count = attention_masks.sum(dim=1)
+    num_to_corrupt = torch.ceil(corruption_amounts * token_count).long()
+
+    shuffled = [torch.randperm(int(token_count[i]), device=batch.device) for i in range(batch_size)]
+
+    category_starts = torch.tensor([
+        tokenizer.PITCH_IDS_START + 1,
+        tokenizer.VELOCITY_IDS_START + 1,
+        tokenizer.DURATION_IDS_START + 1,
+        tokenizer.TIME_SHIFT_IDS_START + 1,
+    ], device=batch.device)
+    category_sizes = torch.tensor([
+        tokenizer.VELOCITY_IDS_START - tokenizer.PITCH_IDS_START - 1,
+        tokenizer.DURATION_IDS_START - tokenizer.VELOCITY_IDS_START - 1,
+        tokenizer.TIME_SHIFT_IDS_START - tokenizer.DURATION_IDS_START - 1,
+        tokenizer.VOCAB_SIZE - tokenizer.TIME_SHIFT_IDS_START - 1,
+    ], device=batch.device)
+
+    cat_idx = (torch.bucketize(batch, category_starts, right=True) - 1).clamp_(min=0)
+
+    corrupt_batch = batch.clone()
+    corruption_mask = torch.zeros_like(batch, dtype=torch.bool)
+
+    for i in range(batch_size):
+        indices = shuffled[i][:num_to_corrupt[i]]
+        attr_types = cat_idx[i, indices]
+        rand_offsets = (torch.rand(len(indices), device=batch.device) * category_sizes[attr_types].float()).long()
+        corrupt_batch[i, indices] = category_starts[attr_types] + rand_offsets
+        corruption_mask[i, indices] = True
+
+    return corrupt_batch, corruption_mask
 
 
 def HarmonyCorruption(batch):
@@ -147,83 +192,95 @@ def DiscreteGaussianCorruption(batch, attention_masks):
 
 
 # ---------------------------------------------------------------------------
-# Smoke test
+# Smoke tests
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    dataset = dataloader.SymbolicMusicDataset("./data/textro/test")
-    loader = DataLoader(
-        dataset,
-        batch_size=5,
-        shuffle=True,
-        num_workers=0,
-        drop_last=False, # Use for train not otherwise
-        pin_memory=torch.cuda.is_available(),
-    )
-    batch = next(iter(loader))
-    print(batch['input_ids'], batch['attention_mask'].shape)
-    print(batch['input_ids'].shape, batch['attention_mask'].shape)
-
-    # ----- DiscreteGaussianCorruption smoke test ------------------------------
+    # -------------------------------------------------------------------------
+    # Setup
+    # -------------------------------------------------------------------------
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    input_ids = batch["input_ids"].to(device)
+    dataset = dataloader.SymbolicMusicDataset("./data/textro/test")
+    loader = DataLoader(dataset, batch_size=5, shuffle=True, num_workers=0,
+                        drop_last=False, pin_memory=torch.cuda.is_available())
+    batch = next(iter(loader))
+    input_ids    = batch["input_ids"].to(device)
     attention_mask = batch["attention_mask"].to(device)
+    batch_size   = input_ids.shape[0]
+    token_counts = attention_mask.sum(dim=1)
 
-    corrupt_batch, abs_delta_sums, gaussian_stds = DiscreteGaussianCorruption(
-        input_ids, attention_mask
-    )
-    print(f"\nDiscreteGaussianCorruption (device={device})")
-    print(f"  corrupt_batch:  shape={tuple(corrupt_batch.shape)} dtype={corrupt_batch.dtype} on {corrupt_batch.device}")
-    print(f"  abs_delta_sums: shape={tuple(abs_delta_sums.shape)} dtype={abs_delta_sums.dtype} on {abs_delta_sums.device}")
-    print(f"  gaussian_stds:  shape={tuple(gaussian_stds.shape)} dtype={gaussian_stds.dtype} on {gaussian_stds.device}")
-
-    # PAD positions must remain untouched.
-    pad_positions = attention_mask == 0
-    pad_ok = torch.equal(corrupt_batch[pad_positions], input_ids[pad_positions])
-
-    # Every (non-PAD) token must remain inside its original category band, and
-    # the corruption must never produce a per-category mask token.
-    bands = [
+    category_bounds = [
         ("pitch",      tokenizer.PITCH_IDS_START + 1,      tokenizer.VELOCITY_IDS_START - 1),
         ("velocity",   tokenizer.VELOCITY_IDS_START + 1,   tokenizer.DURATION_IDS_START - 1),
         ("duration",   tokenizer.DURATION_IDS_START + 1,   tokenizer.TIME_SHIFT_IDS_START - 1),
         ("time_shift", tokenizer.TIME_SHIFT_IDS_START + 1, tokenizer.VOCAB_SIZE - 1),
     ]
-    real = attention_mask == 1
-    for name, lo, hi in bands:
-        in_band_orig = real & (input_ids >= lo) & (input_ids <= hi)
-        if in_band_orig.any():
-            seg = corrupt_batch[in_band_orig]
-            stayed = bool(((seg >= lo) & (seg <= hi)).all().item())
-            print(f"  {name:10s} stayed in [{lo},{hi}]: {stayed}  (n={int(in_band_orig.sum())})")
+    mask_id_set = set(tokenizer.MASK_IDs)
 
+    print(f"Loaded batch: shape={tuple(input_ids.shape)}  device={device}")
+
+    # -------------------------------------------------------------------------
+    # MaskingCorruption
+    # -------------------------------------------------------------------------
+    print("\n=== MaskingCorruption ===")
+    print(f"  {'amount':>6}  {'sample':>6}  {'real_tokens':>11}  {'expected':>8}  {'actual':>6}  {'match':>5}  {'pad_ok':>6}")
+    for amount in [0.0, 0.5, 1.0]:
+        amounts = torch.full((batch_size,), amount, device=device)
+        corrupt_batch, corruption_mask = MaskingCorruption(
+            input_ids, attention_mask, tokenizer.MASK_IDs, tokenizer.PAD_ID, amounts
+        )
+        for i in range(batch_size):
+            expected = int(torch.ceil(amounts[i] * token_counts[i].float()).item())
+            actual   = int(corruption_mask[i].sum().item())
+            pad_ok   = torch.equal(corrupt_batch[i][attention_mask[i] == 0],
+                                   input_ids[i][attention_mask[i] == 0])
+            print(f"  {amount:>6.1f}  {i:>6}  {int(token_counts[i]):>11}  {expected:>8}  {actual:>6}  {str(expected == actual):>5}  {str(pad_ok):>6}")
+
+    # -------------------------------------------------------------------------
+    # UniformCorruption
+    # -------------------------------------------------------------------------
+    print("\n=== UniformCorruption ===")
+    print(f"  {'amount':>6}  {'sample':>6}  {'real_tokens':>11}  {'expected':>8}  {'actual':>6}  {'match':>5}  {'pad_ok':>6}  {'no_masks':>8}  {'cat_ok':>6}")
+    for amount in [0.0, 0.5, 1.0]: # could verify with more, but this works fine so far.ssssssssssssssssssssssssssssssssssssssssssssssssssssssss
+        amounts = torch.full((batch_size,), amount, device=device)
+        corrupt_batch, corruption_mask = UniformCorruption(
+            input_ids, attention_mask, tokenizer.PAD_ID, amounts
+        )
+        for i in range(batch_size):
+            expected  = int(torch.ceil(amounts[i] * token_counts[i].float()).item())
+            actual    = int(corruption_mask[i].sum().item())
+            pad_ok    = torch.equal(corrupt_batch[i][attention_mask[i] == 0],
+                                    input_ids[i][attention_mask[i] == 0])
+            no_masks  = not any((corrupt_batch[i] == m).any().item() for m in mask_id_set)
+            cat_ok    = all(
+                category_bounds[int(pos) % 4][1] <= corrupt_batch[i, pos].item() <= category_bounds[int(pos) % 4][2]
+                for pos in corruption_mask[i].nonzero(as_tuple=True)[0]
+            )
+            print(f"  {amount:>6.1f}  {i:>6}  {int(token_counts[i]):>11}  {expected:>8}  {actual:>6}  {str(expected == actual):>5}  {str(pad_ok):>6}  {str(no_masks):>8}  {str(cat_ok):>6}")
+
+    # -------------------------------------------------------------------------
+    # DiscreteGaussianCorruption
+    # -------------------------------------------------------------------------
+    print("\n=== DiscreteGaussianCorruption ===")
+    corrupt_batch, abs_delta_sums, gaussian_stds = DiscreteGaussianCorruption(input_ids, attention_mask)
+
+    pad_ok = torch.equal(corrupt_batch[attention_mask == 0], input_ids[attention_mask == 0])
     leaked = any(bool((corrupt_batch == m).any().item()) for m in tokenizer.MASK_IDs)
-    print(f"  PAD preserved: {pad_ok}   mask-id leaked into output: {leaked}")
-    print(f"  gaussian_stds (rows=samples, cols=pitch/vel/dur/ts):\n{gaussian_stds}")
-    print(f"  abs_delta_sums (rows=samples, cols=pitch/vel/dur/ts):\n{abs_delta_sums}")
+    print(f"  pad_preserved={pad_ok}  mask_id_leaked={leaked}")
 
-    # Accounting check: sum(|input - corrupted|) over all positions must equal
-    # the sum of abs_delta_sums returned by the function (both measure the
-    # same quantity at different aggregation granularities).
+    real = attention_mask == 1
+    for name, lo, hi in category_bounds:
+        in_band = real & (input_ids >= lo) & (input_ids <= hi)
+        if in_band.any():
+            stayed = bool(((corrupt_batch[in_band] >= lo) & (corrupt_batch[in_band] <= hi)).all().item())
+            print(f"  {name:10s} stayed in [{lo},{hi}]: {stayed}  (n={int(in_band.sum())})")
+
     abs_diff_sum = (input_ids - corrupt_batch).abs().sum().item()
     delta_total  = abs_delta_sums.sum().item()
-    print(f"  sum |input - corrupted|:    {abs_diff_sum}")
-    print(f"  sum abs_delta_sums:         {delta_total}")
-    print(f"  reconcile (must be equal):  {abs_diff_sum == delta_total}")
-    assert abs_diff_sum == delta_total, (
-        f"abs_delta_sums mismatch: |input-corrupt| sum {abs_diff_sum} "
-        f"!= abs_delta_sums.sum() {delta_total}"
-    )
+    print(f"  delta reconcile (must be equal): {abs_diff_sum} == {delta_total} → {abs_diff_sum == delta_total}")
+    assert abs_diff_sum == delta_total
 
-    # Correlation check: per (sample, category), a larger std should drive a
-    # larger |delta| sum -- E[|delta_sum| | std] is roughly proportional to
-    # std (linearly so before clamping, sublinear at the edges of the
-    # category). Flatten both [batch_size, 4] tables and compute Pearson r.
     stds_flat   = gaussian_stds.flatten().float()
     deltas_flat = abs_delta_sums.flatten().float()
     corr = torch.corrcoef(torch.stack([stds_flat, deltas_flat]))[0, 1].item()
-    print(f"  Pearson(std, |delta_sum|) over {stds_flat.numel()} (sample, cat) pairs: {corr:.3f}")
-    assert corr > 0.5, (
-        f"expected strongly positive correlation between std and |delta_sum|, "
-        f"got r={corr:.3f}"
-    )
-
+    print(f"  Pearson(std, |delta|) = {corr:.3f}  (expect > 0.5)")
+    assert corr > 0.5
