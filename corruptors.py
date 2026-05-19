@@ -26,9 +26,17 @@ def UniformCorruption(batch):
     #TODO
 
 
-def HarmonyCorruption(batch):
-    None
+def HarmonyCorruption(batch,harmonic_content):
     #TODO
+    # Given vector of chord/scale ids, corrupt based on harmonic distance. 
+    pass
+
+def IntervalCorruption(batch,bias="near"):
+    # TODO
+    # Corrupt based on "intervalic" distance with either near intervals {bias = near} 
+    # or far intervals {bias = "far"}
+    # 
+    pass
 
 
 def DiscreteGaussianCorruption(batch, attention_masks):
