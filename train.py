@@ -204,8 +204,9 @@ def main(train_config, model_config, model_size):
             y.reshape(-1),
             reduction='none',
         ).reshape(B, S)
-        n_tokens = attn_mask.sum().clamp(min=1)
-        loss = (loss_per_pos * attn_mask).sum() / n_tokens
+        n_tokens_predicted = attn_mask if pred_mask is None else (attn_mask*pred_mask)
+        n_tokens_predicted = n_tokens_predicted.sum().clamp(min=1)
+        loss = (loss_per_pos * attn_mask).sum() / n_tokens_predicted
 
       # Gradient accumulation: dividing by accum_steps makes the *sum* of the per-microbatch
       # gradients match (approximately) the gradient of one big batch of size
@@ -214,8 +215,8 @@ def main(train_config, model_config, model_size):
       # the train loader uses drop_last=True.
       (loss / train_config.accum_steps).backward()
 
-      epoch_loss   += loss.item() * n_tokens.item()
-      epoch_tokens += n_tokens.item()
+      epoch_loss   += loss.item() * n_tokens_predicted.item()
+      epoch_tokens += n_tokens_predicted.item()
       n_micro += 1
 
       # Step + zero only once per `accum_steps` micro-batches. Until then the gradients
@@ -257,9 +258,11 @@ def main(train_config, model_config, model_size):
             y.reshape(-1),
             reduction='none',
         ).reshape(B, S)
-        n_tokens = attn_mask.sum().clamp(min=1)
+        n_tokens_predicted = attn_mask if pred_mask is None else (attn_mask*pred_mask)
+        n_tokens_predicted = n_tokens_predicted.sum().clamp(min=1)
+    
         val_loss_sum += (loss_per_pos * attn_mask).sum().item()
-        val_tokens   += n_tokens.item()
+        val_tokens   += n_tokens_predicted.item()
 
     val_loss = val_loss_sum / max(val_tokens, 1)
     print(f"epoch {epoch:3d}  train_loss={train_loss:.4f}  val_loss={val_loss:.4f}")
