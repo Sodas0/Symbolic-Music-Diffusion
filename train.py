@@ -28,11 +28,11 @@ USE_WANDB     = True               # set False to disable logging entirely
 class TrainConfig:
   epochs: int = 128
   batch_size: int = 32
-  lr: float = 3e-3
+  lr: float = 3e-4
   beta1: float = 0.9
   beta2: float = 0.999
   eps: float = 1e-8
-  weight_decay: float = 0.001
+  weight_decay: float = 0.0
   sampling_eps: float = 1e-3
   antithetic_sampling: bool = True # Ensures that each batch has a good distribution over samples with different amounts of corruption
   time_conditioning: bool = True
@@ -180,6 +180,9 @@ def main(train_config, model_config, model_size):
       y         = batch["input_ids"].to(device)
       attn_mask = batch["attention_mask"].to(device)
       t_vals    = batch["t_vals"].to(device)
+      pred_mask = batch["prediction_mask"]
+      if pred_mask is not None: 
+        pred_mask = pred_mask.to(device)
 
       # AMP: under this context, eligible ops (Linear / matmul / SDPA / GELU / ...) run
       # in bf16 and produce bf16 activations -- about half the memory and noticeably
@@ -189,7 +192,7 @@ def main(train_config, model_config, model_size):
         # For absorbing state prediction_mask should be 1 on masked tokens and 0 elsewhere.
         # Gaussian corruption perturbs every non-PAD position, so score everything and pass prediction_mask=None.
         # If removing catagory-specific corruption values, then t_vals should have dimension 1 and the model config needs to be adjusted to reflect that
-        logits = model(indices=x, sigma=t_vals, attention_mask=attn_mask, prediction_mask=None)
+        logits = model(indices=x, sigma=t_vals, attention_mask=attn_mask, prediction_mask=pred_mask)
 
         # Cross-entropy at every (b, s); reduction='none' so we can mask PAD before averaging.
         # The model's wrong-category logits are -inf so they vanish in softmax; PAD positions get a
@@ -218,6 +221,7 @@ def main(train_config, model_config, model_size):
       # Step + zero only once per `accum_steps` micro-batches. Until then the gradients
       # for each micro-batch accumulate inside the .grad tensors.
       if n_micro % train_config.accum_steps == 0:
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
         optimizer.zero_grad()
         global_step += 1
@@ -242,8 +246,11 @@ def main(train_config, model_config, model_size):
         y         = batch["input_ids"].to(device)
         attn_mask = batch["attention_mask"].to(device)
         t_vals    = batch["t_vals"].to(device)
+        pred_mask = batch["prediction_mask"]
+        if pred_mask is not None: 
+          pred_mask = pred_mask.to(device)
 
-        logits = model(indices=x, sigma=t_vals, attention_mask=attn_mask, prediction_mask=None)
+        logits = model(indices=x, sigma=t_vals, attention_mask=attn_mask, prediction_mask=pred_mask)
         B, S, V = logits.shape
         loss_per_pos = F.cross_entropy(
             logits.reshape(-1, V),

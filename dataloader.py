@@ -61,17 +61,29 @@ class SymbolicMusicDataloader(DataLoader):
     def __init__(self, *args, corruptor, **kwargs):
         super().__init__(*args, **kwargs)
         self.corruptor = corruptor
+        # MaskingCorruption's second return is the per-position corruption mask
+        # (meant to be passed straight through to the model as `prediction_mask`).
+        # All other corruptors return `abs_delta_sums` there and want
+        # `prediction_mask=None` -- the model scores every position because at
+        # inference time there's no oracle telling it which tokens were perturbed.
+        # Compared by name to avoid a circular `import corruptors` here.
+        self._is_masking = corruptor.__name__ == 'MaskingCorruption'
 
     def __iter__(self):
         for batch in super().__iter__():
-            corrupt_ids, abs_delta_sums, t_vals = self.corruptor(
+            corrupt_ids, second, t_vals = self.corruptor(
                 batch['input_ids'], batch['attention_mask']
             )
+            if self._is_masking:
+                prediction_mask, abs_delta_sums = second, None
+            else:
+                prediction_mask, abs_delta_sums = None, second
             yield {
                 **batch,
-                'corrupt_ids':    corrupt_ids,
-                'abs_delta_sums': abs_delta_sums,
-                't_vals':    t_vals,
+                'corrupt_ids':     corrupt_ids,
+                'abs_delta_sums':  abs_delta_sums,
+                'prediction_mask': prediction_mask,
+                't_vals':          t_vals,
             }
 
 

@@ -3,6 +3,7 @@
 #SBATCH -p eecs
 #SBATCH --gres=gpu:1
 #SBATCH -c 5
+#SBATCH --exclude=cn-gpu3
 
 
 cd /nfs/guille/eecs_research/soundbendor/ianT/SymbolicMusicDiffusion/project
