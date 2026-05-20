@@ -29,7 +29,7 @@ except ImportError:
     _WANDB_AVAILABLE = False
 
 WANDB_PROJECT = "symbolic-music-diffusion"
-WANDB_ENTITY  = "symbolic_music_diffusion"
+WANDB_ENTITY  = "symbolic-music-diffusion"
 
 
 # ---------------------------------------------------------------------------

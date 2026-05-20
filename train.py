@@ -21,7 +21,7 @@ except ImportError:
 # Wandb config — fill these in before running
 # ---------------------------------------------------------------------------
 WANDB_PROJECT = "symbolic-music-diffusion"
-WANDB_ENTITY  = "symbolic_music_diffusion"
+WANDB_ENTITY  = "symbolic-music-diffusion"
 USE_WANDB     = True               # set False to disable logging entirely
 
 @dataclass
