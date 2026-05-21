@@ -13,6 +13,8 @@ python test.py \
     --batch_size 256 \
     --num_workers 4
 
+Saves to: eval_results/DIT_epoch=33_val=3.1940/
+
 --- Option 2: Multiple random runs → reports mean ± std ---
 
 python test.py \
@@ -22,6 +24,9 @@ python test.py \
     --batch_size 256 \
     --num_workers 4 \
     --runs 10
+
+Saves to: eval_results/DIT_epoch=33_val=3.1940/run_1/ ... run_10/
+          eval_results/DIT_epoch=33_val=3.1940/aggregate/
 
 --- Option 3: Multiple reproducible runs → same numbers every time ---
 
@@ -45,6 +50,16 @@ python test.py \
     --runs 10 \
     --seed 42 \
     --wandb
+
+--- Option 5: Custom output directory ---
+
+python test.py \
+    --checkpoint saved_models/micro/DiscreteGaussianCorruption/DIT_epoch=33_val=3.1940.pt \
+    --model_size micro \
+    --test_dir data/textro/test \
+    --batch_size 256 \
+    --num_workers 4 \
+    --output_dir my_results/run_a
 
 ----------------------------------------------------------------
 ARGUMENTS EXPLAINED
@@ -81,6 +96,109 @@ ARGUMENTS EXPLAINED
                 WANDB_PROJECT / WANDB_ENTITY in test.py.
                 Requires: wandb login (see WANDB SETUP below).
 
+--output_dir    Where to save results files.
+                Default: ./eval_results/<checkpoint_name>/
+                Override if you want results in a specific folder.
+
+----------------------------------------------------------------
+OUTPUT FILES (saved automatically every run)
+----------------------------------------------------------------
+
+For --runs 1, everything goes directly into <output_dir>/:
+
+  results.json                   full metrics dict, reloadable in Python
+  summary.csv                    flat table: subset, attribute, mean_dist,
+                                 accuracy, n_tokens
+  confusion_pitch_all.npy        128 × 128  int64 array
+  confusion_pitch_changed.npy    128 × 128
+  confusion_velocity_all.npy     128 × 128
+  confusion_velocity_changed.npy 128 × 128
+  confusion_duration_all.npy     106 × 106
+  confusion_duration_changed.npy 106 × 106
+  confusion_time_shift_all.npy   106 × 106
+  confusion_time_shift_changed.npy 106 × 106
+
+For --runs 10, each run saves its own folder (run_1/ ... run_10/)
+plus an aggregate/ folder with:
+
+  aggregate_summary.csv          mean ± std across all runs
+  confusion_<attr>_<subset>.npy  summed confusion matrix across all runs
+
+----------------------------------------------------------------
+CONFUSION MATRIX: HOW TO READ AND VISUALISE
+----------------------------------------------------------------
+
+A confusion matrix cm has shape (N, N) where N is the number of
+discrete values for that attribute (128 for pitch/velocity,
+106 for duration/time_shift).
+
+  cm[true_value, predicted_value] = count
+
+  - The diagonal (top-left to bottom-right) = correct predictions.
+  - Off-diagonal entries = errors.
+  - A good model has a bright diagonal and near-zero elsewhere.
+  - Errors clustered close to the diagonal = small numeric mistakes
+    (e.g. pitch off by 1-2 semitones), which is acceptable.
+  - Errors scattered far from diagonal = the model is confused.
+
+--- Load and inspect in Python ---
+
+import numpy as np
+
+cm = np.load('eval_results/DIT_epoch=33_val=3.1940/confusion_pitch_all.npy')
+print(cm.shape)          # (128, 128)
+print(cm.diagonal())     # counts of exact hits per pitch value
+print(cm.sum())          # total tokens evaluated
+
+# accuracy from the matrix
+accuracy = cm.diagonal().sum() / cm.sum()
+print(f"Pitch accuracy: {accuracy:.2%}")
+
+--- Visualise as a heatmap (requires matplotlib) ---
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+cm = np.load('eval_results/DIT_epoch=33_val=3.1940/confusion_pitch_all.npy')
+
+# Normalise each row so colours show error rates, not raw counts
+# (avoids bright spots just because some pitch values appear more often)
+row_sums = cm.sum(axis=1, keepdims=True).clip(min=1)
+cm_norm  = cm / row_sums
+
+fig, ax = plt.subplots(figsize=(10, 8))
+img = ax.imshow(cm_norm, origin='lower', cmap='Blues', aspect='auto')
+ax.set_xlabel('Predicted value')
+ax.set_ylabel('True value')
+ax.set_title('Pitch confusion matrix (row-normalised)')
+plt.colorbar(img, ax=ax, label='Fraction of predictions')
+plt.tight_layout()
+plt.savefig('confusion_pitch.png', dpi=150)
+plt.show()
+
+--- Read the summary CSV ---
+
+import csv
+
+with open('eval_results/DIT_epoch=33_val=3.1940/summary.csv') as f:
+    for row in csv.DictReader(f):
+        print(row)
+
+# or with pandas:
+import pandas as pd
+df = pd.read_csv('eval_results/DIT_epoch=33_val=3.1940/summary.csv')
+print(df)
+
+--- Reload full results dict ---
+
+import json
+
+with open('eval_results/DIT_epoch=33_val=3.1940/results.json') as f:
+    results = json.load(f)
+
+# e.g. mean distance for pitch on changed tokens:
+print(results['changed']['pitch']['mean_dist'])
+
 ----------------------------------------------------------------
 WANDB SETUP (collaborative — all teammates share one project)
 ----------------------------------------------------------------
@@ -109,7 +227,7 @@ WANDB SETUP (collaborative — all teammates share one project)
    You can compare runs on the wandb dashboard.
 
 ----------------------------------------------------------------
-WHAT THE OUTPUT MEANS
+WHAT THE PRINTED OUTPUT MEANS
 ----------------------------------------------------------------
 
 For --runs 1, the script prints two tables (ALL tokens / CHANGED only).
