@@ -1,4 +1,5 @@
 
+import argparse
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -286,16 +287,46 @@ def main(train_config, model_config, model_size):
     wandb.finish()
 
 
+_CORRUPTORS = {
+  'DiscreteGaussianCorruption': corruptors.DiscreteGaussianCorruption,
+  'MaskingCorruption':          corruptors.MaskingCorruption,
+  'UniformCorruption':          corruptors.UniformCorruption,
+}
+
 if __name__ == '__main__':
+  parser = argparse.ArgumentParser(description='Train the Symbolic Music Diffusion model.')
+  parser.add_argument('--model_size',    type=str,   default='tiny',
+                      choices=list(model_lib.PRESETS.keys()),
+                      help='Model preset size (default: tiny)')
+  parser.add_argument('--corruptor',     type=str,   default='DiscreteGaussianCorruption',
+                      choices=list(_CORRUPTORS.keys()),
+                      help='Corruption method (default: DiscreteGaussianCorruption)')
+  parser.add_argument('--epochs',        type=int,   default=TrainConfig.epochs)
+  parser.add_argument('--batch_size',    type=int,   default=TrainConfig.batch_size)
+  parser.add_argument('--lr',            type=float, default=TrainConfig.lr)
+  parser.add_argument('--weight_decay',  type=float, default=TrainConfig.weight_decay)
+  parser.add_argument('--accum_steps',   type=int,   default=TrainConfig.accum_steps)
+  parser.add_argument('--no_amp',              action='store_true',
+                      help='Disable AMP (bf16); forces fp32 throughout')
+  parser.add_argument('--no_grad_checkpoint',  action='store_true',
+                      help='Disable gradient checkpointing (uses more VRAM, slightly faster)')
+  parser.add_argument('--no_wandb',            action='store_true',
+                      help='Disable wandb logging even if USE_WANDB=True')
+  args = parser.parse_args()
 
-  MODEL_SIZE = 'tiny'
-  train_config = TrainConfig()
+  train_config = TrainConfig(
+    epochs               = args.epochs,
+    batch_size           = args.batch_size,
+    lr                   = args.lr,
+    weight_decay         = args.weight_decay,
+    accum_steps          = args.accum_steps,
+    use_amp              = not args.no_amp,
+    gradient_checkpointing = not args.no_grad_checkpoint,
+  )
+  train_config.corruptor = _CORRUPTORS[args.corruptor]
 
-  model_config = None
-  if MODEL_SIZE not in model_lib.PRESETS:
-    # Create custom config, not implimented
-    None
-  else:
-    model_config = model_lib.PRESETS[MODEL_SIZE]
+  if args.no_wandb:
+    USE_WANDB = False
 
-  main(train_config, model_config, MODEL_SIZE)
+  model_config = model_lib.PRESETS[args.model_size]
+  main(train_config, model_config, args.model_size)
