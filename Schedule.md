@@ -13,12 +13,12 @@
 
 ### May 17 - 23:
 - Models finished training
-- WandB setup
-- Completed testing script
+- ~~WandB setup~~
+- ~~Completed testing script~~
 - Begin testing
     - Tests to run:
         - Compare 3 small models with different corruption methods
-        - Compare 3 larger models with different corruption methods
+        - Compare 3 larger models with different corruption methods (If time allows)
         - Check generative capabilities of best models
             - Compare nearest-neighbor edit-distance of within the data-set samples to edit-distance between data set samples and generated samples.
                 - If anyone has a better idea for checking that it generates plausible music let me know, but this is my best proposal.
