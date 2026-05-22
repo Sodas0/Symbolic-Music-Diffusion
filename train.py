@@ -291,7 +291,7 @@ _CORRUPTORS = {
   'DiscreteGaussianCorruption': corruptors.DiscreteGaussianCorruption,
   'MaskingCorruption':          corruptors.MaskingCorruption,
   'UniformCorruption':          corruptors.UniformCorruption,
-  'MelodicLogCorruption':     corruptors.Melodic_Log_Corruption,
+  'MelodicLogCorruption':     corruptors.MelodicLogCorruption,
 }
 
 if __name__ == '__main__':
