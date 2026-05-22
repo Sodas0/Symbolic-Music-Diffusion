@@ -240,12 +240,10 @@ def MelodicLogCorruption(batch, attention_masks):
 
     pitch_probs = melodic_distance_weighting(
         candidate_offsets,
-        per_position_size.unsqueeze(-1),
     )  # [B, T, K]
 
     other_probs = log_weighting(
         candidate_offsets,
-        per_position_size.unsqueeze(-1),
     )  # [B, T, K]
 
     use_pitch = (cat_idx == 0).unsqueeze(-1)
@@ -272,7 +270,15 @@ def MelodicLogCorruption(batch, attention_masks):
 
     corrupted[to_corrupt] = new_values[to_corrupt]
 
-    return corrupted, corruption_amounts
+
+    applied_abs_delta = (corrupted - batch).abs()
+    abs_delta_sums = torch.zeros(
+        batch_size, category_starts.numel(), dtype=torch.long, device=batch.device,
+    )
+    abs_delta_sums.scatter_add_(dim=1, index=cat_idx, src=applied_abs_delta)  # shape: [batch_size, 4]
+
+
+    return corrupted, applied_abs_delta, corruption_amounts
     
 
 
