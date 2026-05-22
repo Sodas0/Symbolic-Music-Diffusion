@@ -31,11 +31,41 @@ def HarmonyCorruption(batch,harmonic_content):
     # Given vector of chord/scale ids, corrupt based on harmonic distance. 
     pass
 
-def IntervalCorruption(batch,bias="near"):
+
+def IntervalCorruption(batch,attention_masks,bias="near"):
     # TODO
     # Corrupt based on "intervalic" distance with either near intervals {bias = near} 
     # or far intervals {bias = "far"}
     # 
+    # I assumine batch, attention_masks are B x T
+    #
+    category_starts = torch.tensor(
+        [tokenizer.PITCH_IDS_START + 1, tokenizer.VELOCITY_IDS_START + 1,
+         tokenizer.DURATION_IDS_START + 1, tokenizer.TIME_SHIFT_IDS_START + 1],
+        device=batch.device,
+    )
+    category_maxs = torch.tensor(
+        [tokenizer.VELOCITY_IDS_START - 1, tokenizer.DURATION_IDS_START - 1,
+         tokenizer.TIME_SHIFT_IDS_START - 1, tokenizer.VOCAB_SIZE - 1],
+        device=batch.device,
+    )
+    # Ignore all masked ids (pads)
+    # TODO WHAT IS AN EFFICIENT WAY TO SAMPLE FROM DIFFERENT NON-PAD LENGTH IDs?
+    # randomly (uniform)sample t from T (0-1)
+    t_scaled = torch.randint(1,11)
+    t = t_scaled/10
+    # randomly sample t ids per batch element
+    num_samples = batch.size(1)//t_scaled
+    rand_ids = torch.randint(0,batch.size(1),size=(num_samples)) # note that I sample the same IDs from each batch, rather than randomly along each batch item. 
+    # rand_ids = torch.randint(0,batch.shape(1),size=(batch.size(0),num_samples)) # I think this is the alternate version
+    rand_ids = torch.sort(rand_ids,dim=-1)
+    # split batch into pitch, velo, duration, time_shit based on sampled ids
+    #pitch ids
+
+    
+
+    # for each type of id, randomly sample than many shifts from saved distributions
+    # replace! 
     pass
 
 
