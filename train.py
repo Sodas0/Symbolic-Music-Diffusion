@@ -1,4 +1,5 @@
 
+import argparse
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,18 +22,18 @@ except ImportError:
 # Wandb config — fill these in before running
 # ---------------------------------------------------------------------------
 WANDB_PROJECT = "symbolic-music-diffusion"
-WANDB_ENTITY  = "symbolic_music_diffusion"
+WANDB_ENTITY  = "symbolic-music-diffusion"
 USE_WANDB     = True               # set False to disable logging entirely
 
 @dataclass
 class TrainConfig:
-  epochs: int = 128
-  batch_size: int = 32
-  lr: float = 3e-3
+  epochs: int = 64
+  batch_size: int = 256 # ~~ 26-28GB of VRAM
+  lr: float = 3e-4
   beta1: float = 0.9
   beta2: float = 0.999
   eps: float = 1e-8
-  weight_decay: float = 0.001
+  weight_decay: float = 0.0
   sampling_eps: float = 1e-3
   antithetic_sampling: bool = True # Ensures that each batch has a good distribution over samples with different amounts of corruption
   time_conditioning: bool = True
@@ -41,7 +42,7 @@ class TrainConfig:
   # summing their gradients, and only step the optimizer once. This simulates
   # an effective batch of `batch_size * accum_steps` without the memory cost
   # of that batch. Set accum_steps=1 to disable (original behavior).
-  accum_steps: int = 16
+  accum_steps: int = 2
   # AMP (Automatic Mixed Precision): run matmuls/linears in bf16 (half the bytes,
   # 2-4x faster on Ampere+) while keeping numerically sensitive ops (norms, loss
   # accumulation) in fp32. Auto-falls back to fp32 on CPU or pre-Ampere GPUs.
@@ -180,6 +181,9 @@ def main(train_config, model_config, model_size):
       y         = batch["input_ids"].to(device)
       attn_mask = batch["attention_mask"].to(device)
       t_vals    = batch["t_vals"].to(device)
+      pred_mask = batch["prediction_mask"]
+      if pred_mask is not None: 
+        pred_mask = pred_mask.to(device)
 
       # AMP: under this context, eligible ops (Linear / matmul / SDPA / GELU / ...) run
       # in bf16 and produce bf16 activations -- about half the memory and noticeably
@@ -189,7 +193,7 @@ def main(train_config, model_config, model_size):
         # For absorbing state prediction_mask should be 1 on masked tokens and 0 elsewhere.
         # Gaussian corruption perturbs every non-PAD position, so score everything and pass prediction_mask=None.
         # If removing catagory-specific corruption values, then t_vals should have dimension 1 and the model config needs to be adjusted to reflect that
-        logits = model(indices=x, sigma=t_vals, attention_mask=attn_mask, prediction_mask=None)
+        logits = model(indices=x, sigma=t_vals, attention_mask=attn_mask, prediction_mask=pred_mask)
 
         # Cross-entropy at every (b, s); reduction='none' so we can mask PAD before averaging.
         # The model's wrong-category logits are -inf so they vanish in softmax; PAD positions get a
@@ -201,8 +205,9 @@ def main(train_config, model_config, model_size):
             y.reshape(-1),
             reduction='none',
         ).reshape(B, S)
-        n_tokens = attn_mask.sum().clamp(min=1)
-        loss = (loss_per_pos * attn_mask).sum() / n_tokens
+        n_tokens_predicted = attn_mask if pred_mask is None else (attn_mask*pred_mask)
+        n_tokens_predicted = n_tokens_predicted.sum().clamp(min=1)
+        loss = (loss_per_pos * attn_mask).sum() / n_tokens_predicted
 
       # Gradient accumulation: dividing by accum_steps makes the *sum* of the per-microbatch
       # gradients match (approximately) the gradient of one big batch of size
@@ -211,13 +216,14 @@ def main(train_config, model_config, model_size):
       # the train loader uses drop_last=True.
       (loss / train_config.accum_steps).backward()
 
-      epoch_loss   += loss.item() * n_tokens.item()
-      epoch_tokens += n_tokens.item()
+      epoch_loss   += loss.item() * n_tokens_predicted.item()
+      epoch_tokens += n_tokens_predicted.item()
       n_micro += 1
 
       # Step + zero only once per `accum_steps` micro-batches. Until then the gradients
       # for each micro-batch accumulate inside the .grad tensors.
       if n_micro % train_config.accum_steps == 0:
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
         optimizer.zero_grad()
         global_step += 1
@@ -242,17 +248,22 @@ def main(train_config, model_config, model_size):
         y         = batch["input_ids"].to(device)
         attn_mask = batch["attention_mask"].to(device)
         t_vals    = batch["t_vals"].to(device)
+        pred_mask = batch["prediction_mask"]
+        if pred_mask is not None: 
+          pred_mask = pred_mask.to(device)
 
-        logits = model(indices=x, sigma=t_vals, attention_mask=attn_mask, prediction_mask=None)
+        logits = model(indices=x, sigma=t_vals, attention_mask=attn_mask, prediction_mask=pred_mask)
         B, S, V = logits.shape
         loss_per_pos = F.cross_entropy(
             logits.reshape(-1, V),
             y.reshape(-1),
             reduction='none',
         ).reshape(B, S)
-        n_tokens = attn_mask.sum().clamp(min=1)
+        n_tokens_predicted = attn_mask if pred_mask is None else (attn_mask*pred_mask)
+        n_tokens_predicted = n_tokens_predicted.sum().clamp(min=1)
+    
         val_loss_sum += (loss_per_pos * attn_mask).sum().item()
-        val_tokens   += n_tokens.item()
+        val_tokens   += n_tokens_predicted.item()
 
     val_loss = val_loss_sum / max(val_tokens, 1)
     print(f"epoch {epoch:3d}  train_loss={train_loss:.4f}  val_loss={val_loss:.4f}")
@@ -276,16 +287,46 @@ def main(train_config, model_config, model_size):
     wandb.finish()
 
 
+_CORRUPTORS = {
+  'DiscreteGaussianCorruption': corruptors.DiscreteGaussianCorruption,
+  'MaskingCorruption':          corruptors.MaskingCorruption,
+  'UniformCorruption':          corruptors.UniformCorruption,
+}
+
 if __name__ == '__main__':
+  parser = argparse.ArgumentParser(description='Train the Symbolic Music Diffusion model.')
+  parser.add_argument('--model_size',    type=str,   default='tiny',
+                      choices=list(model_lib.PRESETS.keys()),
+                      help='Model preset size (default: tiny)')
+  parser.add_argument('--corruptor',     type=str,   default='DiscreteGaussianCorruption',
+                      choices=list(_CORRUPTORS.keys()),
+                      help='Corruption method (default: DiscreteGaussianCorruption)')
+  parser.add_argument('--epochs',        type=int,   default=TrainConfig.epochs)
+  parser.add_argument('--batch_size',    type=int,   default=TrainConfig.batch_size)
+  parser.add_argument('--lr',            type=float, default=TrainConfig.lr)
+  parser.add_argument('--weight_decay',  type=float, default=TrainConfig.weight_decay)
+  parser.add_argument('--accum_steps',   type=int,   default=TrainConfig.accum_steps)
+  parser.add_argument('--no_amp',              action='store_true',
+                      help='Disable AMP (bf16); forces fp32 throughout')
+  parser.add_argument('--no_grad_checkpoint',  action='store_true',
+                      help='Disable gradient checkpointing (uses more VRAM, slightly faster)')
+  parser.add_argument('--no_wandb',            action='store_true',
+                      help='Disable wandb logging even if USE_WANDB=True')
+  args = parser.parse_args()
 
-  MODEL_SIZE = 'tiny'
-  train_config = TrainConfig()
+  train_config = TrainConfig(
+    epochs               = args.epochs,
+    batch_size           = args.batch_size,
+    lr                   = args.lr,
+    weight_decay         = args.weight_decay,
+    accum_steps          = args.accum_steps,
+    use_amp              = not args.no_amp,
+    gradient_checkpointing = not args.no_grad_checkpoint,
+  )
+  train_config.corruptor = _CORRUPTORS[args.corruptor]
 
-  model_config = None
-  if MODEL_SIZE not in model_lib.PRESETS:
-    # Create custom config, not implimented
-    None
-  else:
-    model_config = model_lib.PRESETS[MODEL_SIZE]
+  if args.no_wandb:
+    USE_WANDB = False
 
-  main(train_config, model_config, MODEL_SIZE)
+  model_config = model_lib.PRESETS[args.model_size]
+  main(train_config, model_config, args.model_size)

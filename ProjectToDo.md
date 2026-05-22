@@ -25,8 +25,8 @@
 
 **Peter**
 - Create corruption method
-    - At least one other method: either uniform token replacement (per attribute type) or some other music-theory informed methods if you have other ideas.
-    - Corruption methods should take a value between 0 and 1 per item in the batch as input and use that to determine the amount of corruption to be applied (ie. 1.0 = all tokens masked).
+    - At least one other method: either ~~uniform token~~ recipricol log_2 replacement (per attribute type) or some other music-theory informed methods if you have other ideas.
+    - ~~Corruption methods should take a value between 0 and 1 per item in the batch as input and use that to determine the amount of corruption to be applied (ie. 1.0 = all tokens masked).~~
 - Add to testing script:
     - Some music theory-based evaluation metrics for tonal coherence and/or scale adherence + note duration and syncopation distributions would be great
     - Train baseline model (Hamony corrupt)

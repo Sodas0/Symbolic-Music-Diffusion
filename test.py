@@ -11,6 +11,8 @@ token attribute's numeric meaning:
 """
 
 import argparse
+import csv
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,7 +31,7 @@ except ImportError:
     _WANDB_AVAILABLE = False
 
 WANDB_PROJECT = "symbolic-music-diffusion"
-WANDB_ENTITY  = "symbolic_music_diffusion"
+WANDB_ENTITY  = "symbolic-music-diffusion"
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +96,16 @@ _ATTR = {
 
 _T_EDGES = [0.0, 0.25, 0.50, 0.75, 1.01]  # corruption-level bin edges
 
+# Size (number of discrete values) and first valid token ID for each attribute.
+# Used to convert token IDs → 0-based offsets for confusion matrix indexing.
+_CAT_SIZES  = {1: 128, 2: 128, 3: len(tokenizer.TIME_BINS), 4: len(tokenizer.TIME_BINS)}
+_CAT_STARTS = {
+    1: tokenizer.PITCH_IDS_START      + 1,
+    2: tokenizer.VELOCITY_IDS_START   + 1,
+    3: tokenizer.DURATION_IDS_START   + 1,
+    4: tokenizer.TIME_SHIFT_IDS_START + 1,
+}
+
 
 @torch.no_grad()
 def evaluate(
@@ -149,6 +161,16 @@ def evaluate(
         for subset in ('all', 'changed')
     }
 
+    # confusion matrices: for each (subset, cat_id), a 2D array where
+    # conf[true_offset, pred_offset] counts how many times that pair occurred.
+    conf_matrices = {
+        subset: {
+            cat_id: np.zeros((_CAT_SIZES[cat_id], _CAT_SIZES[cat_id]), dtype=np.int64)
+            for cat_id in _ATTR
+        }
+        for subset in ('all', 'changed')
+    }
+
     n_seqs_seen = 0
     for batch in loader:
         x0          = batch['input_ids'].to(device)    # [B, S] ground truth
@@ -181,6 +203,16 @@ def evaluate(
             for cat_id in _ATTR:
                 # per-attribute corruption level (0-indexed: cat 1→col 0, etc.)
                 cat_t = t_vals[:, cat_id - 1]  # [B]
+
+                # confusion matrix: accumulate (true_offset, pred_offset) pairs
+                # across all t-bins for this subset+attribute
+                pos_cat = base_mask & (categories == cat_id)
+                if pos_cat.any():
+                    sz       = _CAT_SIZES[cat_id]
+                    start    = _CAT_STARTS[cat_id]
+                    true_off = (x0[pos_cat]   - start).clamp(0, sz - 1).cpu().numpy()
+                    pred_off = (preds[pos_cat] - start).clamp(0, sz - 1).cpu().numpy()
+                    np.add.at(conf_matrices[subset][cat_id], (true_off, pred_off), 1)
 
                 for bi in range(n_tbins):
                     lo, hi   = _T_EDGES[bi], _T_EDGES[bi + 1]
@@ -224,7 +256,7 @@ def evaluate(
                 'by_t':      by_t,
             }
 
-    return results
+    return results, conf_matrices
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +309,77 @@ def print_aggregated(all_results: list) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Saving
+# ---------------------------------------------------------------------------
+
+def _nan_to_none(obj):
+    """Recursively replace float NaN with None so the dict is valid JSON."""
+    if isinstance(obj, float) and obj != obj:
+        return None
+    if isinstance(obj, dict):
+        return {k: _nan_to_none(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_nan_to_none(v) for v in obj]
+    return obj
+
+
+def save_results(results: dict, conf_matrices: dict, output_dir: Path) -> None:
+    """Save one run's results to output_dir.
+
+    Writes:
+        results.json               — full nested metrics dict
+        summary.csv                — flat table (one row per subset × attribute)
+        confusion_<attr>_<subset>.npy  — raw confusion matrix per attribute/subset
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    with open(output_dir / 'results.json', 'w') as f:
+        json.dump(_nan_to_none(results), f, indent=2)
+
+    with open(output_dir / 'summary.csv', 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['subset', 'attribute', 'mean_dist', 'accuracy', 'n_tokens'])
+        for subset in ('all', 'changed'):
+            for _, (attr_name, _) in _ATTR.items():
+                s = results[subset][attr_name]
+                writer.writerow([subset, attr_name,
+                                  s['mean_dist'], s['accuracy'], s['n_tokens']])
+
+    for subset in ('all', 'changed'):
+        for cat_id, (attr_name, _) in _ATTR.items():
+            np.save(output_dir / f'confusion_{attr_name}_{subset}.npy',
+                    conf_matrices[subset][cat_id])
+
+    print(f">> Saved results to {output_dir}")
+
+
+def save_aggregate(all_results: list, all_conf_matrices: list, output_dir: Path) -> None:
+    """Save mean ± std summary and summed confusion matrices across all runs."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    with open(output_dir / 'aggregate_summary.csv', 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['subset', 'attribute',
+                          'mean_dist_mean', 'mean_dist_std',
+                          'accuracy_mean',  'accuracy_std'])
+        for subset in ('all', 'changed'):
+            for _, (attr_name, _) in _ATTR.items():
+                dists = [r[subset][attr_name]['mean_dist'] for r in all_results]
+                accs  = [r[subset][attr_name]['accuracy']  for r in all_results]
+                writer.writerow([subset, attr_name,
+                                  np.mean(dists), np.std(dists),
+                                  np.mean(accs),  np.std(accs)])
+
+    # Sum confusion matrices across all runs for a stable aggregate count matrix
+    for subset in ('all', 'changed'):
+        for cat_id, (attr_name, _) in _ATTR.items():
+            summed = sum(cm[subset][cat_id] for cm in all_conf_matrices)
+            np.save(output_dir / f'confusion_{attr_name}_{subset}.npy', summed)
+
+    print(f">> Saved aggregate results to {output_dir}")
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -313,6 +416,11 @@ def main() -> None:
         '--wandb', action='store_true', default=False,
         help='Log evaluation results to wandb (uses WANDB_PROJECT/WANDB_ENTITY in test.py).',
     )
+    parser.add_argument(
+        '--output_dir', type=str, default=None,
+        help='Directory to save results (JSON, CSV, confusion matrices). '
+             'Defaults to ./eval_results/<checkpoint_stem>/.',
+    )
     args = parser.parse_args()
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -344,11 +452,15 @@ def main() -> None:
     dit = model_lib.DIT(SimpleNamespace(model=model_config), tokenizer.VOCAB_SIZE)
     dit.load_state_dict(torch.load(args.checkpoint, map_location=device))
     dit = dit.to(device)
+    ckpt_stem   = Path(args.checkpoint).stem
+    output_root = Path(args.output_dir) if args.output_dir else Path('eval_results') / ckpt_stem
     print(f">> Loaded: {args.checkpoint}")
     print(f">> Test dir: {args.test_dir}")
     print(f">> Runs: {args.runs}  |  Seed: {'random each run' if args.seed is None else f'{args.seed}+i'}")
+    print(f">> Output dir: {output_root}")
 
-    all_results = []
+    all_results       = []
+    all_conf_matrices = []
     for i in range(args.runs):
         if args.seed is not None:
             s = args.seed + i
@@ -358,7 +470,7 @@ def main() -> None:
                 torch.cuda.manual_seed_all(s)
 
         print(f"\n-- Run {i + 1}/{args.runs}" + (f"  (seed={args.seed + i})" if args.seed is not None else "") + " --")
-        results = evaluate(
+        results, conf_matrices = evaluate(
             dit,
             args.test_dir,
             device,
@@ -366,7 +478,12 @@ def main() -> None:
             num_workers=args.num_workers,
         )
         all_results.append(results)
+        all_conf_matrices.append(conf_matrices)
         print_results(results, run_label=f"run {i + 1}/{args.runs}")
+
+        run_dir = output_root / f'run_{i + 1}' if args.runs > 1 else output_root
+        save_results(results, conf_matrices, run_dir)
+
         if log:
             flat = {}
             for subset in ('all', 'changed'):
@@ -378,6 +495,7 @@ def main() -> None:
 
     if args.runs > 1:
         print_aggregated(all_results)
+        save_aggregate(all_results, all_conf_matrices, output_root / 'aggregate')
         if log:
             agg = {}
             for subset in ('all', 'changed'):
