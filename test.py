@@ -33,6 +33,12 @@ except ImportError:
 WANDB_PROJECT = "symbolic-music-diffusion"
 WANDB_ENTITY  = "symbolic-music-diffusion"
 
+_CORRUPTORS = {
+    'DiscreteGaussianCorruption': corruptors.DiscreteGaussianCorruption,
+    'MaskingCorruption':          corruptors.MaskingCorruption,
+    'UniformCorruption':          corruptors.UniformCorruption,
+}
+
 
 # ---------------------------------------------------------------------------
 # Semantic value helpers
@@ -109,11 +115,12 @@ _CAT_STARTS = {
 
 @torch.no_grad()
 def evaluate(
-    model:      model_lib.DIT,
-    test_dir:   str,
-    device:     torch.device,
-    batch_size: int = 32,
+    model:       model_lib.DIT,
+    test_dir:    str,
+    device:      torch.device,
+    batch_size:  int = 32,
     num_workers: int = 2,
+    corruptor       = corruptors.DiscreteGaussianCorruption,
 ) -> dict:
     """Run the model on the test set; return per-attribute metric dicts.
 
@@ -137,7 +144,7 @@ def evaluate(
         num_workers=num_workers,
         drop_last=False,
         pin_memory=(device.type == 'cuda'),
-        corruptor=corruptors.DiscreteGaussianCorruption,
+        corruptor=corruptor,
     )
 
     # category table – maps vocab id → category id
@@ -403,6 +410,11 @@ def main() -> None:
     parser.add_argument('--batch_size',  type=int, default=32)
     parser.add_argument('--num_workers', type=int, default=2)
     parser.add_argument(
+        '--corruptor', type=str, default='DiscreteGaussianCorruption',
+        choices=list(_CORRUPTORS.keys()),
+        help='Corruption method to apply during evaluation (default: DiscreteGaussianCorruption)',
+    )
+    parser.add_argument(
         '--runs', type=int, default=1,
         help='Number of times to run evaluation (default: 1). '
              'Use >1 to get mean ± std across different random corruptions.',
@@ -476,6 +488,7 @@ def main() -> None:
             device,
             batch_size=args.batch_size,
             num_workers=args.num_workers,
+            corruptor=_CORRUPTORS[args.corruptor],
         )
         all_results.append(results)
         all_conf_matrices.append(conf_matrices)
