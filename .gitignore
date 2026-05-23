@@ -7,3 +7,4 @@ wandb/
 logs/
 .claude/
 *.pt
+/.obsidian
