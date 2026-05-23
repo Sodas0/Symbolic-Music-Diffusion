@@ -11,6 +11,7 @@ import model as model_lib
 import tokenizer
 import dataloader
 import corruptors
+import gaussian_corruptors
 
 try:
   import wandb
@@ -56,7 +57,22 @@ class TrainConfig:
   # staticmethod prevents Python's descriptor protocol from turning class-attribute functions into
   # bound methods. Without it, `train_config.corruptor` evaluates to a method bound to train_config,
   # so callers get train_config silently injected as a hidden first argument.
-  corruptor = staticmethod(corruptors.DiscreteGaussianCorruption)
+  corruptor = staticmethod(gaussian_corruptors.GaussianCorruptionDenseBase)
+  corruptor_variant = None
+  corruptor_sub_variant = None
+
+
+def _corruptor_run_label(train_config):
+  """Build a path- and wandb-safe label combining the corruptor name with the
+  optional variant and sub-variant (joined by '_', only non-None parts
+  included). Used for save_dir and the wandb run name so each run's
+  configuration is visible from the filesystem and the wandb sidebar."""
+  parts = [train_config.corruptor.__name__]
+  if train_config.corruptor_variant is not None:
+    parts.append(train_config.corruptor_variant)
+  if train_config.corruptor_sub_variant is not None:
+    parts.append(train_config.corruptor_sub_variant)
+  return "_".join(parts)
 
 
 def main(train_config, model_config, model_size):
@@ -72,10 +88,12 @@ def main(train_config, model_config, model_size):
     wandb.init(
       project = WANDB_PROJECT,
       entity  = WANDB_ENTITY,
-      name    = f"{model_size}_{train_config.corruptor.__name__}",
+      name    = f"{model_size}_{_corruptor_run_label(train_config)}",
       config  = {
-        "model_size":    model_size,
-        "corruptor":     train_config.corruptor.__name__,
+        "model_size":             model_size,
+        "corruptor":              train_config.corruptor.__name__,
+        "corruptor_variant":      train_config.corruptor_variant,
+        "corruptor_sub_variant":  train_config.corruptor_sub_variant,
         "hidden_size":   model_config.hidden_size,
         "n_blocks":      model_config.n_blocks,
         "n_heads":       model_config.n_heads,
@@ -138,22 +156,26 @@ def main(train_config, model_config, model_size):
 
   train_loader = dataloader.SymbolicMusicDataloader(
         train_dataset,
-        batch_size=train_config.batch_size, 
+        batch_size=train_config.batch_size,
         shuffle=True,
-        num_workers=4, 
+        num_workers=4,
         drop_last=True, # Use for train not otherwise
         pin_memory=torch.cuda.is_available(),
         corruptor=train_config.corruptor,
+        corruptor_variant=train_config.corruptor_variant,
+        corruptor_sub_variant=train_config.corruptor_sub_variant,
     )
 
   val_loader = dataloader.SymbolicMusicDataloader(
         val_dataset,
         batch_size=train_config.batch_size,
         shuffle=False,
-        num_workers=4, 
+        num_workers=4,
         drop_last=False, # Use for train not otherwise
         pin_memory=torch.cuda.is_available(),
         corruptor=train_config.corruptor,
+        corruptor_variant=train_config.corruptor_variant,
+        corruptor_sub_variant=train_config.corruptor_sub_variant,
     )
 
   # The corruptor is a plain function with no learnable params; nothing to add to the optimizer.
@@ -276,9 +298,9 @@ def main(train_config, model_config, model_size):
         "epoch_steps": global_step,
       }, step=epoch)
 
-    # Save model after each epoch. Path: ./saved_models/<size>/<corruptor>/DIT_epoch=N_val=L.pt
+    # Save model after each epoch. Path: ./saved_models/<size>/<corruptor[_variant[_sub_variant]]>/DIT_epoch=N_val=L.pt
     # `train_config.corruptor.__name__` works because staticmethod unwraps to the bare function on access.
-    save_dir = Path(f"./saved_models/{model_size}/{train_config.corruptor.__name__}") 
+    save_dir = Path(f"./saved_models/{model_size}/{_corruptor_run_label(train_config)}")
     save_dir.mkdir(parents=True, exist_ok=True)
     save_path = save_dir / f"DIT_epoch={epoch}_val={val_loss:.4f}.pt"
     torch.save(model.state_dict(), save_path)
@@ -288,9 +310,9 @@ def main(train_config, model_config, model_size):
 
 
 _CORRUPTORS = {
-  'DiscreteGaussianCorruption': corruptors.DiscreteGaussianCorruption,
-  'MaskingCorruption':          corruptors.MaskingCorruption,
-  'UniformCorruption':          corruptors.UniformCorruption,
+  'GaussianCorruptionDenseBase': gaussian_corruptors.GaussianCorruptionDenseBase,
+  'MaskingCorruption':           corruptors.MaskingCorruption,
+  'UniformCorruption':           corruptors.UniformCorruption,
 }
 
 if __name__ == '__main__':
@@ -298,9 +320,15 @@ if __name__ == '__main__':
   parser.add_argument('--model_size',    type=str,   default='tiny',
                       choices=list(model_lib.PRESETS.keys()),
                       help='Model preset size (default: tiny)')
-  parser.add_argument('--corruptor',     type=str,   default='DiscreteGaussianCorruption',
+  parser.add_argument('--corruptor',     type=str,   default='GaussianCorruptionDenseBase',
                       choices=list(_CORRUPTORS.keys()),
-                      help='Corruption method (default: DiscreteGaussianCorruption)')
+                      help='Corruption method (default: GaussianCorruptionDenseBase)')
+  parser.add_argument('--corruptor_variant', type=str, default=None,
+                      help='Optional corruptor variant; forwarded as variant=... when set '
+                           '(e.g. D1, D2 for GaussianCorruptionDenseBase). Default: None.')
+  parser.add_argument('--corruptor_sub_variant', type=str, default=None,
+                      help='Optional corruptor sub-variant; forwarded as match=... when set '
+                           '(e.g. mask, uniform for D2). Default: None.')
   parser.add_argument('--epochs',        type=int,   default=TrainConfig.epochs)
   parser.add_argument('--batch_size',    type=int,   default=TrainConfig.batch_size)
   parser.add_argument('--lr',            type=float, default=TrainConfig.lr)
@@ -324,6 +352,8 @@ if __name__ == '__main__':
     gradient_checkpointing = not args.no_grad_checkpoint,
   )
   train_config.corruptor = _CORRUPTORS[args.corruptor]
+  train_config.corruptor_variant = args.corruptor_variant
+  train_config.corruptor_sub_variant = args.corruptor_sub_variant
 
   if args.no_wandb:
     USE_WANDB = False

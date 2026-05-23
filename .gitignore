@@ -5,3 +5,4 @@ mdlm/watch_folder/
 activate
 wandb/
 logs/
+/.obsidian
