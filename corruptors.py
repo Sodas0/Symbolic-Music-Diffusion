@@ -255,10 +255,13 @@ if __name__ == "__main__":
     assert corr > 0.5
 
     # -------------------------------------------------------------------------
-    # DiscreteGaussianCorruption
+    # GaussianCorruptionDenseBase (D1 variant — matches the legacy
+    # DiscreteGaussianCorruption rate-matched behavior)
     # -------------------------------------------------------------------------
-    print("\n=== DiscreteGaussianCorruption ===")
-    corrupt_batch, abs_delta_sums, gaussian_stds = DiscreteGaussianCorruption(input_ids, attention_mask)
+    print("\n=== GaussianCorruptionDenseBase (variant=D1) ===")
+    corrupt_batch, abs_delta_sums, gaussian_stds = gaussian_corruptors.GaussianCorruptionDenseBase(
+        input_ids, attention_mask, variant="D1",
+    )
 
     pad_ok = torch.equal(corrupt_batch[attention_mask == 0], input_ids[attention_mask == 0])
     leaked = any(bool((corrupt_batch == m).any().item()) for m in tokenizer.MASK_IDs)
