@@ -5,3 +5,5 @@ mdlm/watch_folder/
 activate
 wandb/
 logs/
+.claude/
+*.pt
