@@ -54,7 +54,7 @@ Cross-cutting context:
     midpoint, so it's small but not zero.
   - **Convention in this doc:** when a method is described as
     "H-matched" without qualifier, it means mask-matched (the cleaner,
-    exact reference). Info-matched methods that admit both targets (D4
+    exact reference). Info-matched methods that admit both targets (D2
     in particular) are configurable; see their entries.
 
 ---
@@ -64,15 +64,15 @@ Cross-cutting context:
 | ID  | Method                               | Family  | t_val meaning              | Status                                 |
 | --- | ------------------------------------ | ------- | -------------------------- | -------------------------------------- |
 | D1  | τ-uniform `solve_std`                | Dense   | fraction changed           | **naive baseline** (primary experiment) — natural MDLM analog; included to show H-undershoot motivates the principled fix |
-| D2  | σ-distribution + τ-derived t_val     | Dense   | fraction changed           | probably ignore — t-dist mismatch makes it worse than D1 as a baseline |
+| D2  | MI-matched (mask or uniform; `σ = N^t / √(2πe)` for mask) | Dense   | information destroyed      | **primary principled dense** (primary experiment) — H-curve exact (mask) or close (uniform, off by `H₂(t)`), info-matched, configurable target |
 | D3  | E[\|delta\|]-matched                 | Dense   | displacement budget        | good follow-up — displacement-axis lens; supplementary fairness figure |
-| D4  | MI-matched (mask or uniform; `σ = N^t / √(2πe)` for mask) | Dense   | information destroyed      | **primary principled dense** (primary experiment) — H-curve exact (mask) or close (uniform, off by `H₂(t)`), info-matched, configurable target |
+| D4  | σ-distribution + τ-derived t_val     | Dense   | fraction changed           | probably ignore — t-dist mismatch makes it worse than D1 as a baseline |
 | D5  | ELBO-derived σ schedule              | Dense   | typically fraction changed | follow-up / separate paper |
-| S1  | Bernoulli-gated, τ=rate              | Sparse  | fraction changed           | probably ignore — subsumed by S5 |
-| S2  | Bernoulli-gated, t=displacement      | Sparse  | displacement budget        | probably ignore — subsumed by S4 or S6 |
-| S3  | Bernoulli-gated, t=information       | Sparse  | information destroyed      | probably ignore — subsumed by D4 (dense) or S5 (sparse) |
-| S4  | Bernoulli-gated, rate ∩ displacement | Sparse  | t (joint)                  | good follow-up — sparse displacement-axis double-match |
-| S5  | Bernoulli-gated, rate ∩ information  | Sparse  | t (joint)                  | **primary principled sparse** (primary experiment) — H-curve exact, rate + info matched |
+| S1  | Bernoulli-gated, rate ∩ information  | Sparse  | t (joint)                  | **primary principled sparse** (primary experiment) — H-curve exact, rate + info matched |
+| S2  | Bernoulli-gated, t=displacement      | Sparse  | displacement budget        | probably ignore — subsumed by S5 or S6 |
+| S3  | Bernoulli-gated, t=information       | Sparse  | information destroyed      | probably ignore — subsumed by D2 (dense) or S1 (sparse) |
+| S4  | Bernoulli-gated, τ=rate              | Sparse  | fraction changed           | probably ignore — subsumed by S1 |
+| S5  | Bernoulli-gated, rate ∩ displacement | Sparse  | t (joint)                  | good follow-up — sparse displacement-axis double-match |
 | S6  | Bernoulli-gated, disp ∩ information  | Sparse  | t (joint)                  | good follow-up — exact-H, no-rate-match niche |
 | M1  | 3-component mixture                  | Mixture | varies                     | follow-up / out of scope for primary paper |
 
@@ -81,15 +81,15 @@ Cross-cutting context:
 | ID  | Method                               | Rate | Displacement | Information | t-dist |
 | --- | ------------------------------------ | :--: | :----------: | :---------: | :----: |
 | D1  | τ-uniform `solve_std`                |  ✓   |      ✗       |      ✗      |   ✓    |
-| D2  | σ-distribution + τ-derived           |  ✓   |      ✗       |      ✗      |   ✗    |
+| D2  | MI-matched                           |  ✗   |      ✗       |      ✓      |   ✓    |
 | D3  | E[\|delta\|]-matched                 |  ✗   |      ✓       |      ✗      |   ✓    |
-| D4  | MI-matched                           |  ✗   |      ✗       |      ✓      |   ✓    |
+| D4  | σ-distribution + τ-derived           |  ✓   |      ✗       |      ✗      |   ✗    |
 | D5  | ELBO-derived                         |  ✗   |      ✗       |      ✗      |   ✓*   |
-| S1  | Bernoulli-gated, τ=rate              |  ✓   |      ✗       |      ✗      |   ✓    |
+| S1  | Bernoulli-gated, rate ∩ information  |  ✓   |      ✗       |      ✓      |   ✓    |
 | S2  | Bernoulli-gated, t=displacement      |  ✗   |      ✓       |      ✗      |   ✓    |
 | S3  | Bernoulli-gated, t=information       |  ✗   |      ✗       |      ✓      |   ✓    |
-| S4  | Bernoulli-gated, rate ∩ displacement |  ✓   |      ✓       |      ✗      |   ✓    |
-| S5  | Bernoulli-gated, rate ∩ information  |  ✓   |      ✗       |      ✓      |   ✓    |
+| S4  | Bernoulli-gated, τ=rate              |  ✓   |      ✗       |      ✗      |   ✓    |
+| S5  | Bernoulli-gated, rate ∩ displacement |  ✓   |      ✓       |      ✗      |   ✓    |
 | S6  | Bernoulli-gated, disp ∩ information  |  ✗   |      ✓       |      ✓      |   ✓    |
 | M1  | 3-component mixture                  |  ✓   |      ✓       |      ✓      |   ✓    |
 
@@ -234,24 +234,24 @@ information-destruction profile across t.
 | ID | Method | Match | Specifics |
 |---|---|---|---|
 | D1 | τ-uniform `solve_std` | endpoints only | H = 0 at t = 0 and H ≈ log(N) at τ = 1 (via σ clamping), but the curve **under-shoots** in the middle: at τ = 0.5, H ≈ 0.5·log(2πe·0.74²) ≈ 1.12 vs Mask's ≈ 2.43 nats (N = 128, Uniform's ≈ 3.12 nats). Model trains on less-destroyed inputs across most of the t range. |
-| D2 | σ-distribution + τ-derived | depends on parameterization | with σ ~ U(0, N): τ_effective heavily skewed; with LogUniform σ: closer to either reference curve. Choose σ-distribution to target H-match if generation matters. |
+| D2 | MI-matched (configurable) | **exact** (continuous approx) | `match="mask"`: `σ = N^t / √(2πe)` → H ≈ t · log(N) (matches Mask). `match="uniform"`: `σ = exp(H₂(t)) · N^t / √(2πe)` → H ≈ H₂(t) + t · log(N) (matches Uniform). Differs only at the midpoint, by ≤ log(2) nats. |
 | D3 | E[\|delta\|]-matched | endpoints, **over-shoots middle** | σ = t · N / 2.39 grows linearly, so H ≈ log(t · N) + const grows quickly and saturates near max(log(N)) early. At τ = 0.5, N = 128: H ≈ 4.21 vs Mask's 2.43 nats. Model trains on more-destroyed inputs across most of t. |
-| D4 | MI-matched (configurable) | **exact** (continuous approx) | `match="mask"`: `σ = N^t / √(2πe)` → H ≈ t · log(N) (matches Mask). `match="uniform"`: `σ = exp(H₂(t)) · N^t / √(2πe)` → H ≈ H₂(t) + t · log(N) (matches Uniform). Differs only at the midpoint, by ≤ log(2) nats. |
+| D4 | σ-distribution + τ-derived | depends on parameterization | with σ ~ U(0, N): τ_effective heavily skewed; with LogUniform σ: closer to either reference curve. Choose σ-distribution to target H-match if generation matters. |
 | D5 | ELBO-derived | depends on derived schedule | by design optimizes a likelihood bound — typically yields a schedule close to H-curve-matched but exact behavior depends on derivation. |
-| S1 | Bernoulli-gated, τ = rate | depends on σ schedule | with constant σ matching D4/S5's σ ≈ 0.241·N: matches Uniform's H curve exactly. With arbitrary σ schedule: arbitrary match quality. |
+| S1 | Bernoulli-gated, rate ∩ information | **exact** | info match by construction (σ ≈ 0.241·N, f = t makes `H = t · log(N)` exactly). Also matches rate, making it the best H-curve-matched method that also matches a structural fairness axis. |
 | S2 | Bernoulli-gated, t = displacement | depends on (σ, f) joint | H varies along the displacement-match curve; some (σ, f) splits closer to Uniform's H than others. |
 | S3 | Bernoulli-gated, t = information | **exact** | info match is the construction — `f · 0.5·log(2πe·σ²) = t · log(N)` is exactly the H-curve match condition. |
-| S4 | Bernoulli-gated, rate ∩ displacement | close | constant σ ≈ 0.418·N, f = t gives `H = t · 5.40` vs Uniform's `t · 4.85` for N = 128 → slope ratio 1.11. Slightly steeper than Uniform but linear in t, same endpoints. |
-| S5 | Bernoulli-gated, rate ∩ information | **exact** | info match by construction (σ ≈ 0.241·N, f = t makes `H = t · log(N)` exactly). Also matches rate, making it the best H-curve-matched method that also matches a structural fairness axis. |
+| S4 | Bernoulli-gated, τ = rate | depends on σ schedule | with constant σ matching D2/S1's σ ≈ 0.241·N: matches Uniform's H curve exactly. With arbitrary σ schedule: arbitrary match quality. |
+| S5 | Bernoulli-gated, rate ∩ displacement | close | constant σ ≈ 0.418·N, f = t gives `H = t · 5.40` vs Uniform's `t · 4.85` for N = 128 → slope ratio 1.11. Slightly steeper than Uniform but linear in t, same endpoints. |
 | S6 | Bernoulli-gated, disp ∩ information | **exact** | info match by construction; the curve along the joint disp ∩ info solution preserves `H = t · log(N)`. |
 | M1 | 3-component mixture | tunable to exact | can be constructed to match Uniform's H curve by design — adding it to the three matched scalar axes is free given the extra knobs. |
 
 **Reading the table:**
-- **"exact" methods** (D4, S3, S5, S6, M1) destroy information at the
+- **"exact" methods** (D2, S1, S3, S6, M1) destroy information at the
   same rate as Uniform at every t — their generation behavior should
   closely track Uniform's, whatever that turns out to be. Safest bets
   for "generates approximately like the baseline."
-- **"close" methods** (S4) have small constant deviations from Uniform's
+- **"close" methods** (S5) have small constant deviations from Uniform's
   curve. Generation behavior should be approximately Uniform's, with a
   minor possibility that the slope mismatch causes differences at late
   sampling steps.
@@ -264,7 +264,7 @@ information-destruction profile across t.
   whether Uniform's curve is well-matched to the data in the first
   place. Treat as cases worth running but not necessarily comparable
   on the same axis.
-- **"depends on parameterization"** (D2, S1, S2) means the curve is a
+- **"depends on parameterization"** (D4, S2, S4) means the curve is a
   knob you set — if you want behavior similar to Uniform, choose the
   parameterization that targets H-curve similarity; if you want to
   explore an alternative curve, this is where to do it.
@@ -290,19 +290,19 @@ Gaussian variant — is a question for follow-up work.
 ## Recommended path
 
 **Primary experiment**: 5-method comparison detailed in
-`gaussian-experiments-plan.md`. Headline: **{Masking, Uniform, D1, D4,
-S5}**.
+`gaussian-experiments-plan.md`. Headline: **{Masking, Uniform, D1, D2,
+S1}**.
 
 1. **Masking, Uniform** — existing discrete-diffusion baselines.
 2. **D1** — naive Gaussian; the obvious MDLM analog (τ = E[fraction
    changed]). Included to expose the H-curve undershoot that motivates
    the principled variants.
-3. **D4** — primary principled dense Gaussian; H-curve exact (info
+3. **D2** — primary principled dense Gaussian; H-curve exact (info
    matched), single transition kernel (D3PM §4.2 lineage). Fixes D1's
    H-undershoot. Default `match="mask"` targets `H = t · log(N)` (D3PM
    App. A.7's masking-kernel H-curve); `match="uniform"` adds the
    `H₂(t)` correction to target the uniform-kernel curve instead.
-4. **S5** — primary principled sparse Gaussian; H-curve exact, matches
+4. **S1** — primary principled sparse Gaussian; H-curve exact, matches
    rate *and* information, structurally analogous to Masking/Uniform
    (exactly-clean un-gated positions). Robustness against the
    dense-vs-sparse confound.
@@ -311,14 +311,14 @@ S5}**.
 reference H-curves (mask and uniform agree at the midpoint to within
 ~log(2)) in the middle of t; the model trains on easier-than-baseline
 inputs and is under-prepared for high-noise sampling. Our two
-principled fixes (D4 dense, S5 sparse) match the reference H-curve
+principled fixes (D2 dense, S1 sparse) match the reference H-curve
 exactly and outperform Masking, Uniform, *and* D1. The locality
 property of Gaussian noise is doing the work, and the win is robust
 across the dense/sparse structural choice.
 
 **Supplementary / follow-up**: see `gaussian-experiments-plan.md` for
 the full set of considered methods and the rationale for which to add
-if specific reviewer objections arise (D3 for displacement axis, S4 for
+if specific reviewer objections arise (D3 for displacement axis, S5 for
 sparse displacement, S6 for the "rate match isn't load-bearing"
 argument, D5 for follow-up paper on noise-schedule design).
 
@@ -363,89 +363,7 @@ informative.
 
 ---
 
-## D2. σ-distribution PositionBased (with τ-derived conditioning)
-
-**Controls for (vs. Uniform):**
-- Rate (E[fraction changed]): ✓ (model conditions on τ_effective, which equals the rate)
-- Displacement (E[|delta|]): ✗
-- Information (H(X | X̃)): ✗
-- t-distribution (training-time dist of t_val): ✗ (τ_effective distribution depends on chosen σ distribution; not U(0, 1) in general)
-
-**Idea:** Sample σ directly from some chosen distribution over [0, N] (per sample, per category). Add rounded Gaussian noise at every valid position; clamp. Compute `τ_effective = 1 − erf(0.5/(σ·√2))` and pass τ_effective to the model as the t_val.
-
-This is the inverse parameterization of D1: instead of starting from a target change rate τ and deriving σ, start from σ and derive the effective change rate for conditioning. Subsumes the previously-listed
-`SDBasedDiscreteGaussianCorruption` (uniform σ) and "skewed σ" variants —
-they're all instances of this method with different choices of σ distribution.
-
-**Sub-variants (choice of σ distribution):**
-- **σ ~ U(0, N):** the existing `SDBasedDiscreteGaussianCorruption`. Gives a wide noise spectrum but E[τ] ≈ 0.98 — model rarely sees low-corruption
-  cases.
-- **σ = N · U(0, 1)^k for k > 1:** more mass near σ=0, so the model sees
-  more low-corruption cases. Tunable difficulty.
-- **σ ~ LogUniform(σ_min, σ_max):** spreads samples evenly on the log scale, giving good coverage of both small and large σ values.
-- **σ ~ HalfNormal(scale):** scale chosen to hit a target E[τ].
-
-**Why useful:**
-- Trains on a wider distribution of σ values than D1 — especially the
-  "noise everywhere is significant" regime that D1 undersamples (since
-  τ ~ U(0, 1) → σ < 1 most of the time).
-- Keeps the same τ-axis comparability as D1, because the model still
-  conditions on τ_effective rather than raw σ.
-- Could outperform D1 if iterative sampling needs to handle high-σ noise
-  levels that D1 rarely trains on.
-
-**Why not primary:**
-- Doesn't have the clean "uniform over the comparison axis" property of D1. Whatever σ distribution you pick, the resulting τ distribution is some non-uniform shape, making cross-method comparison less crisp.
-- The "right" σ distribution is empirical — needs justification per task.
-
-**Implementation:** clone `PositionBasedDiscreteGaussianCorruption`, swap
-the `corruption_amounts = torch.rand(...)` + `solve_std` step for direct σ sampling, then compute τ_effective = `1 - torch.erf(0.5/(σ·√2))` to use as the conditioning value.
-
----
-
-## D3. E[|delta|]-matched Gaussian (secondary analysis lens)
-
-**Status:** Recommended as a *secondary analysis*, not a primary corruptor.
-
-**Controls for (vs. Uniform):**
-- Rate (E[fraction changed]): ✗ (Gaussian touches ~98% of positions even at moderate t)
-- Displacement (E[|delta|]): ✓ (by construction — E[|delta|] = t·N/3 matches Uniform)
-- Information (H(X | X̃)): ✗ (different posterior shape at matched displacement)
-- t-distribution (training-time dist of t_val): ✓ (τ ~ U(0, 1))
-
-**Idea:** Parameterize σ to match Uniform's *average token displacement* at
-matched t:
-
-```
-σ ≈ (t · N / 3) / √(2/π)  =  t · N / 2.39
-```
-
-At t = 0.5 with N = 128: σ ≈ 26.8, producing P(round ≠ 0) ≈ 0.98 — ~98% of
-positions change, but each only by a little. Uniform at t = 0.5 changes 50% of
-positions by ~N/3 each. Same total displacement, distributed differently.
-
-**Why useful:**
-- Addresses the "matched τ isn't really fair because Gaussian is locally
-  easier" objection by matching a different fairness criterion — total
-  information destroyed in id-distance terms.
-- Reveals whether the loss-curve gap between Gaussian and Uniform is driven
-  by the "noise budget" or by the *distribution* of that budget across
-  positions.
-
-**Why not primary:**
-- Conditioning semantics drift: t means "displacement budget" for Gaussian
-  but "fraction changed" for Uniform/Masking. Breaks the unified-t-axis
-  story.
-- ~99% positions changing at any non-trivial t contradicts the "matched
-  fraction" intuition that's the whole point of cross-method comparison.
-
-**Implementation:** clone `PositionBasedDiscreteGaussianCorruption`, replace
-the `solve_std(τ)` call with `σ = τ · N / 2.39`. Run alongside D1 to
-produce a supplementary "loss vs E[|delta|]" figure in the paper.
-
----
-
-## D4. MI-matched Gaussian (information-axis fairness lens)
+## D2. MI-matched Gaussian (information-axis fairness lens)
 
 **Status:** Primary principled dense Gaussian (primary experiment).
 Configurable to match either of the two reference H-curves (mask or
@@ -537,16 +455,16 @@ result).
   Uniform at MI-matched t, the gap is explained by *structure of the
   posterior* (concentrated near the original) rather than by destroying
   less information. This is a publishable claim on its own.
-- Complements D3: where D3 matches aggregate id-distance moved, D4
+- Complements D3: where D3 matches aggregate id-distance moved, D2
   matches aggregate information lost. Running both as supplementary
   analyses triangulates which fairness axis drives any loss gap.
 - Defensible derivation: closed-form, parameter-free (no fitted
-  exponent like D2's σ = N · U(0,1)^k), with a one-line theoretical
+  exponent like D4's σ = N · U(0,1)^k), with a one-line theoretical
   justification.
 
 **Caveats / known limitations:**
 - **Conditioning-semantics drift:** t now means "fraction of channel
-  information destroyed" for D4 but "fraction of positions changed"
+  information destroyed" for D2 but "fraction of positions changed"
   for Mask/Uniform. By construction the number is the same, but the
   thing the model conditions on has shifted meaning across corruptors.
   This is the price of matching H rather than rate; it's the whole
@@ -588,6 +506,88 @@ in the paper. If all three lenses tell the same story (Gaussian beats
 Uniform on loss across rate, displacement, *and* information axes),
 that's a strong claim. If they disagree, the disagreements reveal
 which axis is doing the work.
+
+---
+
+## D3. E[|delta|]-matched Gaussian (secondary analysis lens)
+
+**Status:** Recommended as a *secondary analysis*, not a primary corruptor.
+
+**Controls for (vs. Uniform):**
+- Rate (E[fraction changed]): ✗ (Gaussian touches ~98% of positions even at moderate t)
+- Displacement (E[|delta|]): ✓ (by construction — E[|delta|] = t·N/3 matches Uniform)
+- Information (H(X | X̃)): ✗ (different posterior shape at matched displacement)
+- t-distribution (training-time dist of t_val): ✓ (τ ~ U(0, 1))
+
+**Idea:** Parameterize σ to match Uniform's *average token displacement* at
+matched t:
+
+```
+σ ≈ (t · N / 3) / √(2/π)  =  t · N / 2.39
+```
+
+At t = 0.5 with N = 128: σ ≈ 26.8, producing P(round ≠ 0) ≈ 0.98 — ~98% of
+positions change, but each only by a little. Uniform at t = 0.5 changes 50% of
+positions by ~N/3 each. Same total displacement, distributed differently.
+
+**Why useful:**
+- Addresses the "matched τ isn't really fair because Gaussian is locally
+  easier" objection by matching a different fairness criterion — total
+  information destroyed in id-distance terms.
+- Reveals whether the loss-curve gap between Gaussian and Uniform is driven
+  by the "noise budget" or by the *distribution* of that budget across
+  positions.
+
+**Why not primary:**
+- Conditioning semantics drift: t means "displacement budget" for Gaussian
+  but "fraction changed" for Uniform/Masking. Breaks the unified-t-axis
+  story.
+- ~99% positions changing at any non-trivial t contradicts the "matched
+  fraction" intuition that's the whole point of cross-method comparison.
+
+**Implementation:** clone `PositionBasedDiscreteGaussianCorruption`, replace
+the `solve_std(τ)` call with `σ = τ · N / 2.39`. Run alongside D1 to
+produce a supplementary "loss vs E[|delta|]" figure in the paper.
+
+---
+
+## D4. σ-distribution PositionBased (with τ-derived conditioning)
+
+**Controls for (vs. Uniform):**
+- Rate (E[fraction changed]): ✓ (model conditions on τ_effective, which equals the rate)
+- Displacement (E[|delta|]): ✗
+- Information (H(X | X̃)): ✗
+- t-distribution (training-time dist of t_val): ✗ (τ_effective distribution depends on chosen σ distribution; not U(0, 1) in general)
+
+**Idea:** Sample σ directly from some chosen distribution over [0, N] (per sample, per category). Add rounded Gaussian noise at every valid position; clamp. Compute `τ_effective = 1 − erf(0.5/(σ·√2))` and pass τ_effective to the model as the t_val.
+
+This is the inverse parameterization of D1: instead of starting from a target change rate τ and deriving σ, start from σ and derive the effective change rate for conditioning. Subsumes the previously-listed
+`SDBasedDiscreteGaussianCorruption` (uniform σ) and "skewed σ" variants —
+they're all instances of this method with different choices of σ distribution.
+
+**Sub-variants (choice of σ distribution):**
+- **σ ~ U(0, N):** the existing `SDBasedDiscreteGaussianCorruption`. Gives a wide noise spectrum but E[τ] ≈ 0.98 — model rarely sees low-corruption
+  cases.
+- **σ = N · U(0, 1)^k for k > 1:** more mass near σ=0, so the model sees
+  more low-corruption cases. Tunable difficulty.
+- **σ ~ LogUniform(σ_min, σ_max):** spreads samples evenly on the log scale, giving good coverage of both small and large σ values.
+- **σ ~ HalfNormal(scale):** scale chosen to hit a target E[τ].
+
+**Why useful:**
+- Trains on a wider distribution of σ values than D1 — especially the
+  "noise everywhere is significant" regime that D1 undersamples (since
+  τ ~ U(0, 1) → σ < 1 most of the time).
+- Keeps the same τ-axis comparability as D1, because the model still
+  conditions on τ_effective rather than raw σ.
+- Could outperform D1 if iterative sampling needs to handle high-σ noise
+  levels that D1 rarely trains on.
+
+**Why not primary:**
+- Doesn't have the clean "uniform over the comparison axis" property of D1. Whatever σ distribution you pick, the resulting τ distribution is some non-uniform shape, making cross-method comparison less crisp.
+- The "right" σ distribution is empirical — needs justification per task.
+
+**Implementation:** clone `PositionBasedDiscreteGaussianCorruption`, swap
+the `corruption_amounts = torch.rand(...)` + `solve_std` step for direct σ sampling, then compute τ_effective = `1 - torch.erf(0.5/(σ·√2))` to use as the conditioning value.
 
 ---
 
@@ -657,7 +657,7 @@ differentiating through the noise schedule and ensuring monotonicity.
 - The cross-method comparison axis becomes less clean: Uniform and Masking
   don't have an obvious analogous ELBO derivation (their forward processes
   are different rate matrices), so apples-to-apples loss comparison gets
-  harder. Probably best paired with D2's τ-derived conditioning for the
+  harder. Probably best paired with D4's τ-derived conditioning for the
   reported t_val.
 
 **Use case:** later phase of the project, or as a separate paper. Could
@@ -668,7 +668,7 @@ contribute meaningfully to discrete diffusion methodology — there's a real gap
    tractable posterior q(x_{t−1} | x_t, x_0).
 2. Derive (or look up in D3PM/Sohl-Dickstein) the per-timestep KL term as
    a function of (σ_t, model prediction).
-3. During training, sample σ as in D2 (uniform or your choice), but multiply
+3. During training, sample σ as in D4 (uniform or your choice), but multiply
    the cross-entropy loss by the derived ELBO weight at each batch.
 4. Compare ELBO numerically across different fixed σ schedules to see
    which is preferred by the data.
@@ -683,44 +683,50 @@ corrupted positions get rounded N(0, σ²) noise; un-gated positions are
 and `UniformCorruption`). Two free scalar knobs: (σ, f). Can match up to
 2 of (rate, displacement, information) per t.
 
-S1, S2, S3 are single-axis matched (leaving one knob free for
-parameterization choice). S4, S5, S6 are double-axis matched (fully
+S2, S3, S4 are single-axis matched (leaving one knob free for
+parameterization choice). S1, S5, S6 are double-axis matched (fully
 binding both knobs).
 
 ---
 
-## S1. Bernoulli-gated, τ = gate rate (single-axis: rate)
+## S1. Bernoulli-gated, rate ∩ information matched (double-axis)
 
 **Controls for (vs. Uniform):**
-- Rate (E[fraction changed]): ✓ (Bernoulli rate τ matches Uniform's rate)
-- Displacement (E[|delta|]): ✗ (depends on independent σ schedule)
-- Information (H(X | X̃)): ✗ (per-corrupted-position channel still locally peaked)
-- t-distribution (training-time dist of t_val): ✓ (τ ~ U(0, 1))
+- Rate (E[fraction changed]): ✓ (f = t)
+- Displacement (E[|delta|]): ✗
+- Information (H(X | X̃)): ✓ (f · 0.5·log(2πe·σ²) = t · log(N))
+- t-distribution (training-time dist of t_val): ✓ (t ~ U(0, 1))
 
-**Idea:** Sample τ ~ U(0, 1), use as Bernoulli rate; σ has an independent
-schedule (e.g. fixed, or from any distribution in D2). Conditioning t_val = τ.
-Most directly comparable to Uniform's parameterization on the rate axis.
-Sparse-family analog of D1.
+**Idea:** Set `f = t` (rate match), then solve for σ that makes
+information match:
+```
+f · 0.5·log(2πe·σ²) = t · log(N)
+⇒ σ = N / √(2πe)  ≈  0.241 · N   (constant across t!)
+```
+Both knobs are bound: f varies with t, σ is constant. Conditioning t_val = t.
 
 **Why useful:**
-- Structural symmetry with Uniform/Masking: un-gated positions exactly
-  clean, like under both baselines.
-- Tests whether the dense-vs-sparse choice (D1 vs S1) matters at matched
-  rate — useful comparison if D1 underperforms in sampling because of its
-  "every position gets tiny jitter" property at low τ.
+- Matches Uniform on **both** rate and channel information simultaneously.
+  Remaining gap must come from displacement or intrinsic axes.
+- Alternative double-axis claim to S5. The matched pair (rate ∩ info) is
+  more theoretically defensible than (rate ∩ displacement) but less
+  intuitive — pick S5 for the "natural" framing, S1 if the
+  information-theoretic story is the headline.
 
 **Why not primary:**
-- σ schedule becomes an extra design choice. Without principled
-  selection, you're just adding a hyperparameter.
-- Loses D1's direct D3PM lineage (compound process, not a single
-  recognized rate matrix).
+- Same constant-σ caveat as S5 — model only sees one noise magnitude per
+  category. Iterative sampling risk.
+- The information match is less commonly cited as a fairness criterion
+  than rate or displacement, so requires more setup in the paper.
 
 **Implementation:**
 ```python
-gate_rate = torch.rand(B, 4)              # τ
-sigma = sample_sigma_from_schedule(B, 4)  # independent
-to_corrupt = bernoulli(per_position_rate) & valid
-noise = rounded_gauss(sigma_per_pos) * to_corrupt
+SIGMA_D = N_BY_CATEGORY / math.sqrt(2 * math.pi * math.e)  # ≈ 0.241 · N, constant
+t = torch.rand(B, 4)
+f = t                                                       # rate match
+sigma = SIGMA_D.expand(B, 4)                                # information match (with f=t)
+to_corrupt = bernoulli(f.expand_per_position) & valid
+noise = rounded_gauss(sigma.expand_per_position) * to_corrupt
 ```
 
 ---
@@ -768,10 +774,10 @@ noise = rounded_gauss(sigma.expand_per_position) * to_corrupt
 
 ## S3. Bernoulli-gated, t = information budget (single-axis: information)
 
-**Status:** For completeness. Not a strong candidate — D4 already covers
+**Status:** For completeness. Not a strong candidate — D2 already covers
 the dense single-axis information match cleanly; S3 adds the Bernoulli
 gate without a clear additional benefit at this single-axis level. Fills
-out the matrix symmetrically with S1 and S2.
+out the matrix symmetrically with S4 and S2.
 
 **Controls for (vs. Uniform):**
 - Rate (E[fraction changed]): ✗
@@ -781,23 +787,59 @@ out the matrix symmetrically with S1 and S2.
 
 **Idea:** Sample t ~ U(0, 1) and decompose (σ, f) on the curve
 `f · 0.5·log(2πe·σ²) = t·log(N)`. Conditioning t_val = t. Sparse-family
-analog of D4.
+analog of D2.
 
 The free parameter is the (σ, f) joint along the info-match curve;
 typical parameterizations are fixed-σ (with f varying) or fixed-f (with
-σ varying). If f = 1 (no gating), reduces to D4.
+σ varying). If f = 1 (no gating), reduces to D2.
 
-**Why not pursued:** The double-matched S5 (rate ∩ information) already
+**Why not pursued:** The double-matched S1 (rate ∩ information) already
 exploits both knobs of the sparse family; S3 only uses one. No reason to
-prefer S3 over either D4 (simpler, same match) or S5 (same family,
+prefer S3 over either D2 (simpler, same match) or S1 (same family,
 stronger match).
 
 ---
 
-## S4. Bernoulli-gated, rate ∩ displacement matched (double-axis)
+## S4. Bernoulli-gated, τ = gate rate (single-axis: rate)
+
+**Controls for (vs. Uniform):**
+- Rate (E[fraction changed]): ✓ (Bernoulli rate τ matches Uniform's rate)
+- Displacement (E[|delta|]): ✗ (depends on independent σ schedule)
+- Information (H(X | X̃)): ✗ (per-corrupted-position channel still locally peaked)
+- t-distribution (training-time dist of t_val): ✓ (τ ~ U(0, 1))
+
+**Idea:** Sample τ ~ U(0, 1), use as Bernoulli rate; σ has an independent
+schedule (e.g. fixed, or from any distribution in D4). Conditioning t_val = τ.
+Most directly comparable to Uniform's parameterization on the rate axis.
+Sparse-family analog of D1.
+
+**Why useful:**
+- Structural symmetry with Uniform/Masking: un-gated positions exactly
+  clean, like under both baselines.
+- Tests whether the dense-vs-sparse choice (D1 vs S4) matters at matched
+  rate — useful comparison if D1 underperforms in sampling because of its
+  "every position gets tiny jitter" property at low τ.
+
+**Why not primary:**
+- σ schedule becomes an extra design choice. Without principled
+  selection, you're just adding a hyperparameter.
+- Loses D1's direct D3PM lineage (compound process, not a single
+  recognized rate matrix).
+
+**Implementation:**
+```python
+gate_rate = torch.rand(B, 4)              # τ
+sigma = sample_sigma_from_schedule(B, 4)  # independent
+to_corrupt = bernoulli(per_position_rate) & valid
+noise = rounded_gauss(sigma_per_pos) * to_corrupt
+```
+
+---
+
+## S5. Bernoulli-gated, rate ∩ displacement matched (double-axis)
 
 **Status:** Recommended as the **single strongest fairness check** to add
-beyond D1/D3/D4. Cheapest double-axis variant — constant σ, one
+beyond D1/D2/D3. Cheapest double-axis variant — constant σ, one
 Bernoulli gate, no extra knobs to tune.
 
 **Controls for (vs. Uniform):**
@@ -844,48 +886,6 @@ noise = rounded_gauss(sigma.expand_per_position) * to_corrupt
 
 ---
 
-## S5. Bernoulli-gated, rate ∩ information matched (double-axis)
-
-**Controls for (vs. Uniform):**
-- Rate (E[fraction changed]): ✓ (f = t)
-- Displacement (E[|delta|]): ✗
-- Information (H(X | X̃)): ✓ (f · 0.5·log(2πe·σ²) = t · log(N))
-- t-distribution (training-time dist of t_val): ✓ (t ~ U(0, 1))
-
-**Idea:** Set `f = t` (rate match), then solve for σ that makes
-information match:
-```
-f · 0.5·log(2πe·σ²) = t · log(N)
-⇒ σ = N / √(2πe)  ≈  0.241 · N   (constant across t!)
-```
-Both knobs are bound: f varies with t, σ is constant. Conditioning t_val = t.
-
-**Why useful:**
-- Matches Uniform on **both** rate and channel information simultaneously.
-  Remaining gap must come from displacement or intrinsic axes.
-- Alternative double-axis claim to S4. The matched pair (rate ∩ info) is
-  more theoretically defensible than (rate ∩ displacement) but less
-  intuitive — pick S4 for the "natural" framing, S5 if the
-  information-theoretic story is the headline.
-
-**Why not primary:**
-- Same constant-σ caveat as S4 — model only sees one noise magnitude per
-  category. Iterative sampling risk.
-- The information match is less commonly cited as a fairness criterion
-  than rate or displacement, so requires more setup in the paper.
-
-**Implementation:**
-```python
-SIGMA_D = N_BY_CATEGORY / math.sqrt(2 * math.pi * math.e)  # ≈ 0.241 · N, constant
-t = torch.rand(B, 4)
-f = t                                                       # rate match
-sigma = SIGMA_D.expand(B, 4)                                # information match (with f=t)
-to_corrupt = bernoulli(f.expand_per_position) & valid
-noise = rounded_gauss(sigma.expand_per_position) * to_corrupt
-```
-
----
-
 ## S6. Bernoulli-gated, displacement ∩ information matched (double-axis)
 
 **Controls for (vs. Uniform):**
@@ -912,7 +912,7 @@ Conditioning t_val = t (the parameter you sampled, not the resulting rate).
 
 **Why not primary:**
 - Both knobs vary with t, so the parameterization has no closed form —
-  requires a startup lookup table. More complex than S4/S5.
+  requires a startup lookup table. More complex than S5/S1.
 - Feasibility caveats: at small t, the joint solution may require f > 1
   (clamp); at large t, σ saturates against the boundary.
 - The unmatched axis (rate) is the most-cited fairness criterion — drops
@@ -975,7 +975,7 @@ of freedom — enough to match all 3 scalar axes at any feasible t.
   which is a new hyperparameter to tune and justify.
 - The intrinsic locality/shape axes still differ from Uniform regardless
   of how many scalar moments you match — matching all 3 scalars doesn't
-  make the channel equivalent, so the marginal value over S4/S5/S6 is
+  make the channel equivalent, so the marginal value over S1/S5/S6 is
   limited.
 - Implementation complexity (lookup tables solving 3-eq systems per t,
   feasibility checks) is materially higher.

@@ -13,12 +13,12 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "IansNotes/entropy-comparison-methodology.md",
+                "file": "IansNotes/gaussian-corruption-options.md",
                 "mode": "source",
                 "source": false
               },
               "icon": "lucide-file",
-              "title": "entropy-comparison-methodology"
+              "title": "gaussian-corruption-options"
             }
           }
         ]
@@ -94,7 +94,7 @@
             "state": {
               "type": "backlink",
               "state": {
-                "file": "IansNotes/entropy-comparison-methodology.md",
+                "file": "IansNotes/gaussian-corruption-options.md",
                 "collapseAll": false,
                 "extraContext": false,
                 "sortOrder": "alphabetical",
@@ -104,7 +104,7 @@
                 "unlinkedCollapsed": true
               },
               "icon": "links-coming-in",
-              "title": "Backlinks for entropy-comparison-methodology"
+              "title": "Backlinks for gaussian-corruption-options"
             }
           },
           {
@@ -113,12 +113,12 @@
             "state": {
               "type": "outgoing-link",
               "state": {
-                "file": "IansNotes/entropy-comparison-methodology.md",
+                "file": "IansNotes/gaussian-corruption-options.md",
                 "linksCollapsed": false,
                 "unlinkedCollapsed": true
               },
               "icon": "links-going-out",
-              "title": "Outgoing links from entropy-comparison-methodology"
+              "title": "Outgoing links from gaussian-corruption-options"
             }
           },
           {
@@ -156,13 +156,13 @@
             "state": {
               "type": "outline",
               "state": {
-                "file": "IansNotes/entropy-comparison-methodology.md",
+                "file": "IansNotes/gaussian-corruption-options.md",
                 "followCursor": false,
                 "showSearch": false,
                 "searchQuery": ""
               },
               "icon": "lucide-list",
-              "title": "Outline of entropy-comparison-methodology"
+              "title": "Outline of gaussian-corruption-options"
             }
           }
         ]
@@ -183,21 +183,21 @@
       "bases:Create new base": false
     }
   },
-  "active": "8dfd724643c71169",
+  "active": "85be9eebf8bb17c9",
   "lastOpenFiles": [
-    "gaussian_corruptors.py.tmp.846282.817e72863cca",
-    "gaussian_corruptors.py.tmp.846282.f414008bb6ca",
-    "gaussian_corruptors.py.tmp.846282.0b33c8caec87",
-    "gaussian_corruptors.py.tmp.846282.88295ccd0c80",
-    "gaussian_corruptors.py.tmp.846282.f2077139c027",
-    "gaussian_corruptors.py.tmp.846282.650a0eb4cf9e",
-    "gaussian_corruptors.py.tmp.846282.a35c3350a7bb",
-    "data/compute_uniform_entropy_priors.py.tmp.846282.d1496e0685fa",
-    "data/compute_uniform_entropy_priors.py.tmp.846282.2ca6cf7ef8b7",
-    "data/compute_uniform_entropy_priors.py.tmp.846282.b90c79985460",
-    "data/compute_uniform_entropy_priors.py.tmp.846282.3a9079aac1e7",
+    "IansNotes/gaussian-corruption-options.md.tmp.846282.f148a13fb370",
+    "IansNotes/gaussian-corruption-options.md.tmp.846282.ba019d6df4ea",
+    "IansNotes/gaussian-corruption-options.md.tmp.846282.ee05aad903b8",
+    "IansNotes/gaussian-corruption-options.md.tmp.846282.a842b43b17df",
+    "IansNotes/gaussian-corruption-options.md.tmp.846282.7635150b3023",
+    "IansNotes/gaussian-corruption-options.md.tmp.846282.3eab2e28bf49",
+    "IansNotes/gaussian-corruption-options.md.tmp.846282.82745fd40f86",
+    "IansNotes/gaussian-corruption-options.md.tmp.846282.8b2c6c42ad79",
+    "gaussian_corruptors.py.tmp.846282.8b06a56789d9",
+    "sed5GOlLr",
     "IansNotes/gaussian-experiments-plan.md",
     "IansNotes/entropy-comparison-methodology.md",
+    "gaussian_corruptors.py.tmp.846282.817e72863cca",
     "IansNotes/entropy-and-info-loss.md",
     "IansNotes/gaussian-corruption-options.md",
     "IansNotes/citations.md",

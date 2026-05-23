@@ -2,7 +2,7 @@
 lookup table from the training corpus.
 
 One-off: training data is fixed, so the output is the same every run. Saving
-to disk lets the training loop / D4-uniform-match calibration skip the data
+to disk lets the training loop / D2-uniform-match calibration skip the data
 pass. Prints a human-readable summary per category as it goes so the result
 can be eyeballed for sanity.
 

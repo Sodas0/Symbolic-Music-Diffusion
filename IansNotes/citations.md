@@ -6,7 +6,7 @@ Key papers for the Gaussian corruption / entropy-based schedule design work. Eac
 
 **D3PM — Austin et al. 2021** ([arxiv 2107.03006](https://arxiv.org/abs/2107.03006))
 Canonical discrete diffusion paper. Appendix A.7 derives the
-mutual-information-based noise schedule using **per-token marginal entropy** with empirical token frequencies. Direct precedent for our per-position framing and the source of the `H(X | X̃) = t · log(N)` formula for masking and the marginals from which we derive the uniform-kernel analog `H₂(t) + t · log(N)`. D4's σ formula is set so the Gaussian channel's differential entropy matches this curve.
+mutual-information-based noise schedule using **per-token marginal entropy** with empirical token frequencies. Direct precedent for our per-position framing and the source of the `H(X | X̃) = t · log(N)` formula for masking and the marginals from which we derive the uniform-kernel analog `H₂(t) + t · log(N)`. D2's σ formula is set so the Gaussian channel's differential entropy matches this curve.
 
 ## Discrete diffusion: per-position vs sequence-level entropy (the "entropy gap")
 

@@ -31,7 +31,7 @@ Both references are now prior-exact, so the choice between them is about *which 
 ### Step 2: Parameterize each candidate method to match
 For each non-reference method, derive the schedule parameter (σ(t) for Gaussian, gate rate f(t) for sparse Gaussian, etc.) that makes its per-position H match the reference curve at every t.
 
-For D4 specifically, set σ so that `½ log(2πe σ²)` equals the reference target at each t:
+For D2 specifically, set σ so that `½ log(2πe σ²)` equals the reference target at each t:
 - **Mask-match (empirical prior)**: `σ(t) = exp(t · H(Y_i)) / √(2πe)` where `H(Y_i)` is the empirical per-category entropy. Reduces to `σ(t) = N^t / √(2πe)` only under the uniform-prior special case.
 - **Uniform-match (empirical prior)**: `σ(t) = exp(H_uniform_exact(t)) / √(2πe)` with `H_uniform_exact(t)` from the Step 1 lookup table.
 
@@ -95,7 +95,7 @@ For each corruption method, derive `H(Y_i | X_{t,i})` in closed form under the u
 | Uniform             | `H₂(t) + t · H(Y_i)`  | Exact under uniform prior; valid upper bound otherwise (large N). Exact value for any prior is cheaply computable (see "Exact uniform H" below).  |
 | Gaussian (additive) | `½ · log(2πe · σ²)`   | **None** for the differential entropy itself; the matching target may invoke a prior assumption.                                                  |
 
-For D4 (the principled dense-Gaussian variant), set σ so the differential entropy matches the reference curve:
+For D2 (the principled dense-Gaussian variant), set σ so the differential entropy matches the reference curve:
 
 - **Mask-match** (target `t · H(Y_i)`, prior-free):
   $$
@@ -149,13 +149,13 @@ def H_uniform_exact(t, N, p_Y, H_Y):
 
 `O(N)` per t-value. For our N ≈ 100–128 this is microseconds. Precompute a lookup table over a t-grid (e.g., 200 values), interpolate at training/sampling time.
 
-#### Why this matters for D4 calibration
+#### Why this matters for D2 calibration
 
-Using the upper-bound formula `H₂(t) + t · H(Y_i)` as D4's uniform-match target means D4's σ is sized to match an upper bound, not uniform's actual per-position H. So D4-uniform-matched would destroy somewhat *more* info per position than uniform itself under empirical priors — the methods aren't actually at equal per-position H.
+Using the upper-bound formula `H₂(t) + t · H(Y_i)` as D2's uniform-match target means D2's σ is sized to match an upper bound, not uniform's actual per-position H. So D2-uniform-matched would destroy somewhat *more* info per position than uniform itself under empirical priors — the methods aren't actually at equal per-position H.
 
-Using `H_uniform_exact(t)` as the matching target eliminates this gap. D4-uniform-matched then has the same status as D4-mask-matched: matching D4's continuous-Gaussian approximation to an exact reference value, with only the discrete-vs-continuous bin-effect approximation remaining.
+Using `H_uniform_exact(t)` as the matching target eliminates this gap. D2-uniform-matched then has the same status as D2-mask-matched: matching D2's continuous-Gaussian approximation to an exact reference value, with only the discrete-vs-continuous bin-effect approximation remaining.
 
-**Recommendation:** use `H_uniform_exact(t)` (computed as above) as the D4 uniform-match target, not the closed-form upper bound. The upper-bound form is kept in the table for analytic clarity but should not be the calibration target.
+**Recommendation:** use `H_uniform_exact(t)` (computed as above) as the D2 uniform-match target, not the closed-form upper bound. The upper-bound form is kept in the table for analytic clarity but should not be the calibration target.
 
 **Literature precedent for these specific computations:**
 
@@ -202,7 +202,7 @@ Across the field: matching information curves across methods is the standard way
 
 1. **Model-capacity confound (only relevant for optional Step 5):** if the entropy-gap interpretation is used, `L_m(t)` overestimates true joint H when the model hasn't converged or lacks capacity, and the overestimate may differ across methods. Mitigation: train to convergence with sufficient capacity; optionally evaluate with a single "cross-decoder" trained on a mixture of all methods to hold the denoiser fixed; or estimate joint H via a pretrained autoregressive prior on clean data combined with the analytic corruption kernel via Monte Carlo. If Steps 5–7 are skipped (standard held-out / generative evaluation only), this confound doesn't enter.
 
-2. **Uniform-prior approximation (Step 1/2):** the mask reference curve `t · H(Y_i)` is prior-free and exact for any prior. The closed-form uniform reference `H₂(t) + t · H(Y_i)` is exact under uniform prior and a tight upper bound otherwise. **However, the exact uniform per-position H under any empirical prior is also cheaply computable via `O(N)` direct decomposition** (see "Exact uniform-corruption H under empirical prior" subsection). The recommended D4 uniform-match target is this exact value, not the upper-bound closed form. With this in place, no uniform-prior assumption is invoked anywhere in the methodology.
+2. **Uniform-prior approximation (Step 1/2):** the mask reference curve `t · H(Y_i)` is prior-free and exact for any prior. The closed-form uniform reference `H₂(t) + t · H(Y_i)` is exact under uniform prior and a tight upper bound otherwise. **However, the exact uniform per-position H under any empirical prior is also cheaply computable via `O(N)` direct decomposition** (see "Exact uniform-corruption H under empirical prior" subsection). The recommended D2 uniform-match target is this exact value, not the upper-bound closed form. With this in place, no uniform-prior assumption is invoked anywhere in the methodology.
 
 3. **The entropy gap is real and method-dependent:** per-position H matching does *not* equalize sequence-level H exactly. Sequence-level differences across methods at matched per-position H are an expected consequence of method-specific cross-position identifiability — mask leaks most cross-position info, then Gaussian, then uniform. With the optional entropy-gap interpretation (Steps 5–7), this difference is quantified explicitly; without it, the difference shows up as held-out-loss / generative-quality differences that are interpreted as the structural distinction between corruption families. Either way, the fairness of the comparison is provided by per-position matching, not by sequence-level matching.
 

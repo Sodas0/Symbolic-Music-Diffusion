@@ -57,6 +57,7 @@ class TrainConfig:
   # bound methods. Without it, `train_config.corruptor` evaluates to a method bound to train_config,
   # so callers get train_config silently injected as a hidden first argument.
   corruptor = staticmethod(corruptors.DiscreteGaussianCorruption)
+  corruptor_variant = None
 
 
 def main(train_config, model_config, model_size):
@@ -278,7 +279,7 @@ def main(train_config, model_config, model_size):
 
     # Save model after each epoch. Path: ./saved_models/<size>/<corruptor>/DIT_epoch=N_val=L.pt
     # `train_config.corruptor.__name__` works because staticmethod unwraps to the bare function on access.
-    save_dir = Path(f"./saved_models/{model_size}/{train_config.corruptor.__name__}") 
+    save_dir = Path(f"./saved_models/{model_size}/{train_config.corruptor.__name__}{train_config.corruptor_variant if train_config.corruptor_variant != None else ''}") 
     save_dir.mkdir(parents=True, exist_ok=True)
     save_path = save_dir / f"DIT_epoch={epoch}_val={val_loss:.4f}.pt"
     torch.save(model.state_dict(), save_path)

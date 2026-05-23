@@ -18,8 +18,8 @@ or exclusion of each candidate.
 | Masking | (existing) | Baseline 1 |
 | Uniform | (existing) | Baseline 2 |
 | D1: τ-uniform `solve_std` | Dense Gaussian | Naive Gaussian baseline |
-| D4: MI-matched (mask-matched by default; uniform-matched optional) | Dense Gaussian | Principled dense Gaussian |
-| S5: Bernoulli-gated rate ∩ information | Sparse Gaussian | Principled sparse Gaussian |
+| D2: MI-matched (mask-matched by default; uniform-matched optional) | Dense Gaussian | Principled dense Gaussian |
+| S1: Bernoulli-gated rate ∩ information | Sparse Gaussian | Principled sparse Gaussian |
 
 ### Why each method is included
 
@@ -52,7 +52,7 @@ note below) in the middle of t (at τ = 0.5, H ≈ 1.12 vs Mask's 2.43 nats
 for N = 128; Uniform is 3.12 nats), exposing the failure mode that
 motivates the principled variants.
 
-**D4 — MI-matched (principled dense Gaussian)** — `σ = N^t / √(2πe)`
+**D2 — MI-matched (principled dense Gaussian)** — `σ = N^t / √(2πe)`
 (mask-matched, the default), chosen so that `H(X | X̃) ≈ t · log(N)`
 matches the masking-kernel H-curve from D3PM (Austin et al. 2021,
 Appendix A.7). Configurable to match the uniform-kernel curve instead
@@ -66,7 +66,7 @@ information-theoretic criterion rather than ad hoc." Fixes D1's
 H-curve undershoot while staying in the canonical dense-Gaussian
 formulation.
 
-**S5 — Bernoulli-gated rate ∩ information (principled sparse Gaussian)** —
+**S1 — Bernoulli-gated rate ∩ information (principled sparse Gaussian)** —
 constant σ ≈ 0.241·N with f = t. Matches Mask on both rate and
 information by construction (`H = t · log(N)`). Sparse formulation:
 un-gated positions are *exactly clean*, structurally analogous to how
@@ -82,7 +82,7 @@ as the baselines.
 >   uniform data prior.
 >
 > Mask is used as the canonical reference for the H-curve matching arguments
-> in this plan (cleaner derivation, exact formula). D4 is configurable to
+> in this plan (cleaner derivation, exact formula). D2 is configurable to
 > match either curve so we can report robustness to the choice of reference
 > in an ablation if reviewers ask. The full discussion is in
 > `gaussian-corruption-options.md`.
@@ -94,14 +94,14 @@ as the baselines.
    replacement because the denoising task can exploit ordinal locality.
 2. **Naive extension** (D1) shares MDLM's "t = rate" semantics but
    under-shoots the reference H-curve (whether mask or uniform).
-3. **Principled fixes** (D4, S5) match the reference H-curve via
-   different constructions: D4 by tuning dense σ to match information
-   destruction (default target: mask's `t · log(N)`); S5 by gating +
+3. **Principled fixes** (D2, S1) match the reference H-curve via
+   different constructions: D2 by tuning dense σ to match information
+   destruction (default target: mask's `t · log(N)`); S1 by gating +
    tuning σ to match rate and information simultaneously.
-4. **Expected result**: D4 and S5 both outperform Masking, Uniform, and
+4. **Expected result**: D2 and S1 both outperform Masking, Uniform, and
    D1. The locality property is doing the work; the win is robust
    across the dense/sparse structural choice.
-5. **Falsifiable predictions**: if D4 and S5 don't both beat the
+5. **Falsifiable predictions**: if D2 and S1 don't both beat the
    baselines, the locality hypothesis is weaker than claimed. If only
    one wins, the dense/sparse choice matters more than expected and
    becomes a research finding in its own right.
@@ -128,7 +128,7 @@ specific reviewer objection demands them.
 
 - **What could be gained**: a displacement-axis fairness lens. D3
   matches Uniform's expected token displacement at each t (`σ = t · N / 2.39`),
-  the third scalar fairness axis (alongside D4's information match
+  the third scalar fairness axis (alongside D2's information match
   and D1's rate match). Running it would let us claim "Gaussian wins
   on rate-matched, displacement-matched, *and* information-matched
   comparisons" — full fairness triangulation across all three scalar
@@ -142,37 +142,6 @@ specific reviewer objection demands them.
   methods. Best deployed as a supplementary fairness figure if
   reviewers ask "is your win robust on the displacement axis?" rather
   than as a primary comparison.
-
-#### S4 — Bernoulli-gated rate ∩ displacement
-
-- **What could be gained**: a sparse double-axis match on rate and
-  displacement (constant σ ≈ 0.418·N, f = t). Tests the same
-  "matched-displacement Gaussian still wins" hypothesis as D3, but in
-  the sparse family — relevant if S5's rate ∩ information match wins
-  but we want to verify the sparse advantage isn't specific to the
-  information-axis match.
-- **Why not primary**: S4's H-curve is "close" to Uniform's (slope
-  ratio 1.11) but not exact, where S5's is exact. S5 dominates S4 on
-  the H-curve match axis. Information match is also more theoretically
-  defensible than displacement match — H(X | X̃) is the most
-  fundamental "what does the channel destroy" quantity. Best deployed
-  as supplementary if a reviewer specifically asks "does the win
-  survive when matching displacement instead of information in the
-  sparse family?"
-
-#### S6 — Bernoulli-gated displacement ∩ information
-
-- **What could be gained**: a double-axis match that drops the rate
-  match. Useful for arguing "the rate match in S5 isn't load-bearing —
-  even when rate is allowed to drift, matching the two
-  channel-destruction moments (displacement and information) still
-  beats Uniform." Niche but defensible.
-- **Why not primary**: requires a precomputed (σ(t), f(t)) lookup
-  table (no constant-σ solution) and the most-cited fairness axis (rate)
-  is unmatched. Hard to motivate without a specific objection in mind.
-  The strongest reason to run it is a hypothetical reviewer who says
-  "all your sparse variants match rate — show me what happens when you
-  don't" — and that's a niche objection.
 
 #### D5 — ELBO-derived σ schedule
 
@@ -192,39 +161,58 @@ specific reviewer objection demands them.
   paper. The current paper's contribution can stand on H-curve match
   to a baseline without needing the ELBO derivation.
 
+#### S5 — Bernoulli-gated rate ∩ displacement
+
+- **What could be gained**: a sparse double-axis match on rate and
+  displacement (constant σ ≈ 0.418·N, f = t). Tests the same
+  "matched-displacement Gaussian still wins" hypothesis as D3, but in
+  the sparse family — relevant if S1's rate ∩ information match wins
+  but we want to verify the sparse advantage isn't specific to the
+  information-axis match.
+- **Why not primary**: S5's H-curve is "close" to Uniform's (slope
+  ratio 1.11) but not exact, where S1's is exact. S1 dominates S5 on
+  the H-curve match axis. Information match is also more theoretically
+  defensible than displacement match — H(X | X̃) is the most
+  fundamental "what does the channel destroy" quantity. Best deployed
+  as supplementary if a reviewer specifically asks "does the win
+  survive when matching displacement instead of information in the
+  sparse family?"
+
+#### S6 — Bernoulli-gated displacement ∩ information
+
+- **What could be gained**: a double-axis match that drops the rate
+  match. Useful for arguing "the rate match in S1 isn't load-bearing —
+  even when rate is allowed to drift, matching the two
+  channel-destruction moments (displacement and information) still
+  beats Uniform." Niche but defensible.
+- **Why not primary**: requires a precomputed (σ(t), f(t)) lookup
+  table (no constant-σ solution) and the most-cited fairness axis (rate)
+  is unmatched. Hard to motivate without a specific objection in mind.
+  The strongest reason to run it is a hypothetical reviewer who says
+  "all your sparse variants match rate — show me what happens when you
+  don't" — and that's a niche objection.
+
 ### Probably ignore
 
 These are methods that are either subsumed by the primary set
 (redundant — running them adds noise to the comparison without new
 information) or that fall outside the paper's scope.
 
-#### D2 — σ-distribution + τ-derived t_val
+#### D4 — σ-distribution + τ-derived t_val
 
 - **What could be gained**: in principle, training on a broader
   distribution of σ values than D1, addressing D1's σ-concentration
   issue. Some specific choices of σ-distribution (LogUniform,
   power-law) could give a wider noise-magnitude spectrum at training
   time.
-- **Why ignore**: D2 conditions on `τ_effective`, whose distribution is
+- **Why ignore**: D4 conditions on `τ_effective`, whose distribution is
   *not* uniform (it's determined by the chosen σ-distribution). This
   is a ✗ on the t-distribution fairness axis, meaning the model sees a
   non-uniform t-conditioning at training while Uniform / Masking /
-  D1 / D4 / S5 all condition on τ ~ U(0, 1). Including D2 in the
+  D1 / D2 / S1 all condition on τ ~ U(0, 1). Including D4 in the
   comparison introduces a confound that makes its results not directly
   comparable to the others. D1 is strictly better as the "naive
   baseline" role.
-
-#### S1 — Bernoulli-gated, τ = rate
-
-- **What could be gained**: a sparse method that matches only rate
-  (with σ schedule independent). If σ is chosen as a constant equal to
-  N/√(2πe), S1 reduces to S5 exactly. With any other σ choice, S1 is a
-  sparse rate-matched variant.
-- **Why ignore**: subsumed by S5. The case where S1's σ ≈ 0.241·N
-  constant matches D4 / S5's σ is *literally S5*. The case where σ is
-  something else introduces an extra hyperparameter (the σ schedule)
-  without a clear comparison-driven reason. S5 covers the
-  rate-matched-sparse-Gaussian role with a principled σ choice.
 
 #### S2 — Bernoulli-gated, t = displacement
 
@@ -232,11 +220,11 @@ information) or that fall outside the paper's scope.
   with the (σ, f) joint as the free parameter. The displacement-match
   curve in (σ, f)-space provides various decompositions ("few large
   jumps" vs "many small jumps") at fixed displacement budget.
-- **Why ignore**: subsumed by S4 (which adds a rate match on top of
+- **Why ignore**: subsumed by S5 (which adds a rate match on top of
   displacement match) or S6 (which adds an information match). If
-  displacement is the axis of interest, S4 or S6 gives the same
+  displacement is the axis of interest, S5 or S6 gives the same
   displacement match plus an additional constraint. There's no
-  scenario where S2 wins specifically over S4 or S6 unless one
+  scenario where S2 wins specifically over S5 or S6 unless one
   particular (σ, f) decomposition has properties the double-matched
   variants don't — and that's a niche enough finding that it doesn't
   belong in primary experiments.
@@ -246,10 +234,22 @@ information) or that fall outside the paper's scope.
 - **What could be gained**: a sparse single-axis information match.
   Matches Uniform's H-curve exactly (by construction), with the
   (σ, f) joint as the free parameter.
-- **Why ignore**: subsumed by either D4 (dense info-match — same H
-  curve, simpler structure, no compound process) or S5 (sparse
+- **Why ignore**: subsumed by either D2 (dense info-match — same H
+  curve, simpler structure, no compound process) or S1 (sparse
   info-match + rate-match — same H curve, plus rate-axis fairness).
-  No comparison scenario favors S3 over both D4 and S5.
+  No comparison scenario favors S3 over both D2 and S1.
+
+#### S4 — Bernoulli-gated, τ = rate
+
+- **What could be gained**: a sparse method that matches only rate
+  (with σ schedule independent). If σ is chosen as a constant equal to
+  N/√(2πe), S4 reduces to S1 exactly. With any other σ choice, S4 is a
+  sparse rate-matched variant.
+- **Why ignore**: subsumed by S1. The case where S4's σ ≈ 0.241·N
+  constant matches D2 / S1's σ is *literally S1*. The case where σ is
+  something else introduces an extra hyperparameter (the σ schedule)
+  without a clear comparison-driven reason. S1 covers the
+  rate-matched-sparse-Gaussian role with a principled σ choice.
 
 #### M1 — 3-component mixture
 
@@ -263,7 +263,7 @@ information) or that fall outside the paper's scope.
   Reviewers would reasonably ask "why this specific mixture and not
   another?" — and there's no canonical answer. Triple-matching also
   introduces 3+ free parameters in the noise spec, each requiring
-  tuning and justification. The marginal value over S5 / D4 (which
+  tuning and justification. The marginal value over S1 / D2 (which
   already match information, the most fundamental scalar) is limited:
   matching all three scalar moments doesn't make the channel
   equivalent to Uniform anyway, because the intrinsic locality /
@@ -271,4 +271,4 @@ information) or that fall outside the paper's scope.
   diminishing returns. Could be revisited as a deliberate research
   follow-up if a reviewer specifically demands "match every scalar
   axis simultaneously" — but that objection is unlikely given that
-  S5 already matches two of three exactly.
+  S1 already matches two of three exactly.

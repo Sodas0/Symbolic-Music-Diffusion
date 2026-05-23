@@ -148,7 +148,7 @@ $$
 $$
 (exact form: $H_2(1 - t(N-1)/N) + t(N-1)/N \cdot \log(N-1)$).
 
-**Contrast with masking.** Mask gets $t \log N$; uniform gets an extra $H_2(t)$ on top. The $H_2(t)$ is the residual uncertainty about *whether* the observed token is the original or a random hit — masking has no such ambiguity since `[MASK]` is unambiguously a corruption marker. This is the gap the D4 uniform-match formula compensates for. See D3PM (Austin et al. 2021), Appendix A.7 for the original derivation.
+**Contrast with masking.** Mask gets $t \log N$; uniform gets an extra $H_2(t)$ on top. The $H_2(t)$ is the residual uncertainty about *whether* the observed token is the original or a random hit — masking has no such ambiguity since `[MASK]` is unambiguously a corruption marker. This is the gap the D2 uniform-match formula compensates for. See D3PM (Austin et al. 2021), Appendix A.7 for the original derivation.
 
 **Non-uniform-prior generalization.** The two terms have different prior-dependencies. Introduce the latent $A = \mathbb{1}[\text{position was resampled}]$ and decompose:
 $$
