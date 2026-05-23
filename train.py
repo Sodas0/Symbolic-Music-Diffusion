@@ -29,7 +29,7 @@ USE_WANDB     = True               # set False to disable logging entirely
 @dataclass
 class TrainConfig:
   epochs: int = 64
-  batch_size: int = 256 # ~~ 26-28GB of VRAM
+  batch_size: int = 128 # ~~ 26-28GB of VRAM
   lr: float = 3e-4
   beta1: float = 0.9
   beta2: float = 0.999
@@ -43,7 +43,7 @@ class TrainConfig:
   # summing their gradients, and only step the optimizer once. This simulates
   # an effective batch of `batch_size * accum_steps` without the memory cost
   # of that batch. Set accum_steps=1 to disable (original behavior).
-  accum_steps: int = 2
+  accum_steps: int = 4
   # AMP (Automatic Mixed Precision): run matmuls/linears in bf16 (half the bytes,
   # 2-4x faster on Ampere+) while keeping numerically sensitive ops (norms, loss
   # accumulation) in fp32. Auto-falls back to fp32 on CPU or pre-Ampere GPUs.
