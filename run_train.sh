@@ -19,6 +19,7 @@ source /nfs/guille/eecs_research/soundbendor/ianT/miniconda/bin/activate /nfs/gu
 #   1 = D3PM Gaussian (native linear-beta schedule, match=None)
 #   2 = D3PM Gaussian, H-matched to masking
 #   3 = D3PM Gaussian, H-matched to uniform
+#   4 = OG DiscreteGaussian (add-and-clamp, sigma ~ U(0, width/2))
 # NOTE: D3PMGaussianCorruption has no --corruptor_variant (only the optional
 #       --corruptor_sub_variant {mask,uniform}); do not pass --corruptor_variant.
 RUN=1
@@ -37,8 +38,13 @@ elif [ "$RUN" -eq 3 ]; then
     python -u train.py \
         --corruptor D3PMGaussianCorruption \
         --corruptor_sub_variant uniform
+elif [ "$RUN" -eq 4 ]; then
+    # OG DiscreteGaussian — add-and-clamp gaussian, sigma ~ U(0, width/2)
+    # (takes no --corruptor_variant / --corruptor_sub_variant)
+    python -u train.py \
+        --corruptor OGDiscreteGaussianCorruption
 else
-    echo "ERROR: RUN must be 1, 2, or 3 (got '$RUN')" >&2
+    echo "ERROR: RUN must be 1, 2, 3, or 4 (got '$RUN')" >&2
     exit 1
 fi
 

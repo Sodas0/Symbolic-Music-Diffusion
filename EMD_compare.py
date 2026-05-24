@@ -145,20 +145,178 @@ def per_category_emd(
 
     return results
 
-def load_tokens(directory: str) -> tuple[torch.Tensor, int]:
-    """Concatenate all token ids from every .txt file in `directory`.
+# How many sequences to use for the O(N^2) pairwise-similarity metric. The
+# reference set has thousands of files; comparing every pair is needless work,
+# so we randomly subsample down to this many for that one metric (all other
+# metrics use every file). 200 -> ~20k pairs, plenty for a stable mean.
+_MAX_PAIRWISE = 200
+# Number of leading events used for the prefix-collision metric.
+_PREFIX_EVENTS = 8
 
-    Returns a 1-D LongTensor of ids and the number of files read. No padding or
-    fixed length is imposed: per_category_emd works on the flattened marginal,
-    so files of any length are fine.
+
+def _category_bounds() -> list[tuple[str, int, int]]:
+    """(name, lo, hi) per category, matching per_category_emd / the corruptors.
+    lo skips the per-category MASK token at the start of each id range."""
+    return [
+        ("pitch",      tokenizer.PITCH_IDS_START      + 1, tokenizer.VELOCITY_IDS_START   - 1),
+        ("velocity",   tokenizer.VELOCITY_IDS_START   + 1, tokenizer.DURATION_IDS_START   - 1),
+        ("duration",   tokenizer.DURATION_IDS_START   + 1, tokenizer.TIME_SHIFT_IDS_START - 1),
+        ("time_shift", tokenizer.TIME_SHIFT_IDS_START + 1, tokenizer.VOCAB_SIZE           - 1),
+    ]
+
+
+def _band(value: float, thresholds: list[tuple[float, str]]) -> str:
+    """Map a numeric value to an interpretation label. `thresholds` is a list of
+    (upper_bound, label) checked in order; the first bound the value is < gets
+    its label. The final entry should use float('inf') as a catch-all."""
+    for upper, label in thresholds:
+        if value < upper:
+            return label
+    return thresholds[-1][1]
+
+
+def diversity_metrics(per_file: list[np.ndarray], seed: int = 0) -> dict:
+    """Diversity / mode-collapse diagnostics for a set of generated sequences.
+
+    EMD compares only the POOLED token marginal, so it is blind to diversity: a
+    model that emits one sequence repeated N times scores the same EMD as one
+    that emits N distinct sequences, as long as the pooled histogram matches.
+    These metrics measure the thing EMD cannot see -- whether the samples are
+    actually distinct from each other and internally varied.
+
+    Returns a flat dict of raw numbers:
+        unique_frac          fraction of fully-unique sequences (1.0 = no dups)
+        pairwise_sim         mean fraction of positions two samples share
+                             (Hamming similarity; high = samples look alike)
+        within_sample_uniq   mean (distinct events / total events) within a
+                             sample (low = the sample loops/repeats itself)
+        prefix_uniq_frac     fraction of unique first-_PREFIX_EVENTS prefixes
+        H_<cat>              marginal entropy (bits) per category
+        n_distinct_<cat>     number of distinct ids used per category
+    """
+    n = len(per_file)
+    out: dict = {}
+
+    # 1. Exact-duplicate check over full sequences (length included via tuple).
+    uniq = {tuple(s.tolist()) for s in per_file}
+    out["unique_frac"] = len(uniq) / n
+
+    # 2. Pairwise Hamming similarity on a common-length crop, subsampled.
+    rng = np.random.default_rng(seed)
+    idx = (rng.choice(n, size=_MAX_PAIRWISE, replace=False)
+           if n > _MAX_PAIRWISE else np.arange(n))
+    L = min(len(per_file[i]) for i in idx)
+    M = np.stack([per_file[i][:L] for i in idx])
+    eq_counts = []
+    for a in range(len(idx)):
+        # Compare row a against all rows b>a in one vectorized shot.
+        if a + 1 < len(idx):
+            eq_counts.append((M[a] == M[a + 1:]).mean(axis=1))
+    out["pairwise_sim"] = float(np.concatenate(eq_counts).mean()) if eq_counts else float("nan")
+
+    # 3. Within-sample event uniqueness (events = 4-tuples).
+    ratios = []
+    for s in per_file:
+        ev = s[: (len(s) // 4) * 4].reshape(-1, 4)
+        if len(ev) == 0:
+            continue
+        ratios.append(len({tuple(e) for e in ev.tolist()}) / len(ev))
+    out["within_sample_uniq"] = float(np.mean(ratios)) if ratios else float("nan")
+
+    # 4. Prefix-collision check.
+    k = _PREFIX_EVENTS * 4
+    prefixes = {tuple(s[:k].tolist()) for s in per_file}
+    out["prefix_uniq_frac"] = len(prefixes) / n
+
+    # 5. Per-category marginal entropy + coverage.
+    flat = np.concatenate(per_file)
+    for name, lo, hi in _category_bounds():
+        sub = flat[(flat >= lo) & (flat <= hi)]
+        if len(sub) == 0:
+            out[f"H_{name}"] = float("nan")
+            out[f"n_distinct_{name}"] = 0
+            continue
+        _, cnts = np.unique(sub, return_counts=True)
+        p = cnts / cnts.sum()
+        out[f"H_{name}"] = float(-(p * np.log2(p)).sum())
+        out[f"n_distinct_{name}"] = int(len(cnts))
+    return out
+
+
+# Interpretation bands per metric. Each maps a raw value -> a human label so the
+# wandb summary and console show the verdict, not just a number.
+_DIVERSITY_BANDS = {
+    "unique_frac":        [(0.5, "collapsed"), (0.9, "low"), (float("inf"), "healthy")],
+    "pairwise_sim":       [(0.2, "diverse"), (0.5, "low"), (float("inf"), "near-collapse")],
+    "within_sample_uniq": [(0.5, "looping"), (0.9, "repetitive"), (float("inf"), "healthy")],
+    "prefix_uniq_frac":   [(0.5, "collapsed"), (0.9, "low"), (float("inf"), "healthy")],
+    # coverage = gen_H / ref_H, judged relative to the reference set's entropy.
+    "coverage":           [(0.5, "collapsed"), (0.85, "narrow"),
+                           (1.15, "matched"), (float("inf"), "over-dispersed")],
+}
+
+
+def report_diversity(gen_div: dict, ref_div: dict, log: bool) -> None:
+    """Print gen-vs-ref diversity, with interpretation bands, and (if log) send
+    the GEN values to wandb. Only gen values are logged as plotted scalars
+    (wandb.log); ref values + all band labels go to wandb.config so the test set
+    doesn't add redundant series to the graphs."""
+    cats = [c[0] for c in _category_bounds()]
+    scalar_keys = ["unique_frac", "pairwise_sim", "within_sample_uniq", "prefix_uniq_frac"]
+
+    print("\n  DIVERSITY  (gen vs ref) -- guards the mode-collapse blind spot EMD can't see")
+    print(f"    {'metric':<20} {'gen':>8} {'ref':>8}   interpretation (gen)")
+    for k in scalar_keys:
+        band = _band(gen_div[k], _DIVERSITY_BANDS[k])
+        print(f"    {k:<20} {gen_div[k]:>8.3f} {ref_div[k]:>8.3f}   [{band}]")
+
+    print(f"\n    per-category entropy (bits) + coverage = gen_H / ref_H:")
+    coverage = {}
+    for c in cats:
+        gh, rh = gen_div[f"H_{c}"], ref_div[f"H_{c}"]
+        cov = gh / rh if rh and not np.isnan(rh) else float("nan")
+        coverage[c] = cov
+        band = _band(cov, _DIVERSITY_BANDS["coverage"])
+        print(f"    {c:<12} gen_H={gh:5.2f}  ref_H={rh:5.2f}  "
+              f"coverage={cov:5.2f}  [{band}]  "
+              f"({gen_div[f'n_distinct_{c}']} vs {ref_div[f'n_distinct_{c}']} distinct ids)")
+
+    if not log:
+        return
+
+    # Plotted scalars: gen only.
+    plotted = {f"diversity/{k}": gen_div[k] for k in scalar_keys}
+    plotted |= {f"diversity/H_{c}": gen_div[f"H_{c}"] for c in cats}
+    plotted |= {f"diversity/coverage_{c}": coverage[c] for c in cats}
+    wandb.log(plotted)
+
+    # Non-plotted context: gen band labels + the full ref report.
+    wandb.config.update({
+        "diversity_gen_bands": {k: _band(gen_div[k], _DIVERSITY_BANDS[k]) for k in scalar_keys}
+        | {f"coverage_{c}": _band(coverage[c], _DIVERSITY_BANDS["coverage"]) for c in cats},
+        "diversity_ref": ref_div,
+    })
+
+
+def load_tokens(directory: str) -> tuple[torch.Tensor, int, list[np.ndarray]]:
+    """Read all token ids from every .txt file in `directory`.
+
+    Returns (flat_ids, n_files, per_file) where flat_ids is a 1-D LongTensor of
+    every id concatenated (for the marginal-based EMD), n_files is the file
+    count, and per_file is a list of 1-D int arrays, one per file (for the
+    per-sample diversity metrics, which care about sequence identity/structure).
+    No padding or fixed length is imposed; files of any length are fine.
     """
     files = sorted(Path(directory).glob("*.txt"))
     if not files:
         raise FileNotFoundError(f"no .txt files found in {directory}")
+    per_file: list[np.ndarray] = []
     ids: list[int] = []
     for f in files:
-        ids.extend(tokenizer.encode(f.read_text().split()))
-    return torch.tensor(ids, dtype=torch.long), len(files)
+        toks = tokenizer.encode(f.read_text().split())
+        per_file.append(np.asarray(toks, dtype=np.int64))
+        ids.extend(toks)
+    return torch.tensor(ids, dtype=torch.long), len(files), per_file
 
 
 def _label(directory: str) -> str:
@@ -201,8 +359,8 @@ def main() -> None:
     # ------------------------------------------------------------------
     # 1. Load both directories
     # ------------------------------------------------------------------
-    gen_ids, n_gen = load_tokens(args.gen_dir)
-    ref_ids, n_ref = load_tokens(args.ref_dir)
+    gen_ids, n_gen, gen_files = load_tokens(args.gen_dir)
+    ref_ids, n_ref, ref_files = load_tokens(args.ref_dir)
     print(f">> gen: {n_gen} files, {gen_ids.numel():,} tokens  ({args.gen_dir})")
     print(f">> ref: {n_ref} files, {ref_ids.numel():,} tokens  ({args.ref_dir})")
 
@@ -219,6 +377,14 @@ def main() -> None:
     for cat in _CATS:
         print(f"    {cat:<11}: {results[f'emd_{cat}']:.5f}")
     print(f"    {'mean':<11}: {results['emd_mean']:.5f}\n")
+
+    # ------------------------------------------------------------------
+    # 4. Diversity / mode-collapse diagnostics. EMD only sees the pooled
+    #    marginal, so a collapsed generator (one sequence repeated) can score a
+    #    great EMD; these metrics measure the diversity EMD is blind to.
+    # ------------------------------------------------------------------
+    gen_div = diversity_metrics(gen_files)
+    ref_div = diversity_metrics(ref_files)
 
     log = not args.no_wandb
     if args.no_wandb is False and not _WANDB_AVAILABLE:
@@ -246,6 +412,10 @@ def main() -> None:
         )
         wandb.log({f"emd/{cat}": results[f"emd_{cat}"] for cat in _CATS}
                   | {"emd/mean": results["emd_mean"]})
+
+    report_diversity(gen_div, ref_div, log)
+
+    if log:
         print(f">> wandb: {wandb.run.url}")
         wandb.finish()
 

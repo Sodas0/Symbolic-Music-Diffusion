@@ -310,10 +310,11 @@ def main(train_config, model_config, model_size):
 
 
 _CORRUPTORS = {
-  'GaussianCorruptionDenseBase': gaussian_corruptors.GaussianCorruptionDenseBase,
-  'D3PMGaussianCorruption':      gaussian_corruptors.D3PMGaussianCorruption,
-  'MaskingCorruption':           corruptors.MaskingCorruption,
-  'UniformCorruption':           corruptors.UniformCorruption,
+  'GaussianCorruptionDenseBase':  gaussian_corruptors.GaussianCorruptionDenseBase,
+  'OGDiscreteGaussianCorruption': gaussian_corruptors.OGDiscreteGaussianCorruption,
+  'D3PMGaussianCorruption':       gaussian_corruptors.D3PMGaussianCorruption,
+  'MaskingCorruption':            corruptors.MaskingCorruption,
+  'UniformCorruption':            corruptors.UniformCorruption,
 }
 
 if __name__ == '__main__':

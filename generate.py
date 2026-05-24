@@ -13,12 +13,12 @@ Generates sequences by running the trained DIT as a reverse-diffusion
          shrinks over time). Natural match for masking-trained models.
        - 'resample':   full re-prediction. Re-predict every position each step
          and accept all of them; t conditioning drives convergence.
-       - 'd3pm':       D3PM ancestral sampling for D3PMGaussianCorruption models.
-         Start from the uniform prior, predict x0, then RE-NOISE that prediction
-         to the next lower level via the model's own forward kernel (keeps every
-         input in-distribution). Uses the same `match` schedule the model trained
-         with (auto-detected from the checkpoint path). Auto-selected for D3PM
-         checkpoints.
+       - 'ancestral':  ancestral sampling for the gaussian corruptors (D3PM,
+         DiscreteGaussian, dense D1/D2). Start from the uniform prior, predict
+         x0, then RE-NOISE that prediction to the next lower level via the
+         model's OWN forward kernel (keeps every input in-distribution). The
+         kernel + its schedule (D3PM `match`, dense `variant`) are auto-detected
+         from the checkpoint path. Auto-selected for all gaussian checkpoints.
   4. Decode and save each sequence, mirroring the model directory layout:
      data/model_generated/<size>/<corruption_type>/<checkpoint_stem>/<random_name>.txt
 
@@ -90,8 +90,13 @@ def sample_tokens(logits: torch.Tensor, temperature: float):
 
 @torch.no_grad()
 def generate(model, device, *, sequence_type, sampler, steps, temperature,
-             num_samples, seq_len, match=None):
-    """Run the reverse-diffusion sampler; return a [num_samples, seq_len] LongTensor."""
+             num_samples, seq_len, renoise_fn=None, t_start=1.0):
+    """Run the reverse-diffusion sampler; return a [num_samples, seq_len] LongTensor.
+
+    For the 'ancestral' sampler, `renoise_fn(idx, attn, t_vec)` re-noises an x0
+    prediction to the per-category levels `t_vec` via the model's OWN forward
+    kernel, and `t_start` is the top of the conditioning schedule (the max t the
+    model was trained on for that kernel)."""
     B = num_samples
     mask_id_tensor = torch.tensor(_CAT_MASK, device=device)
     attn = torch.ones((B, seq_len), device=device)  # no PAD: every position is real
@@ -123,24 +128,25 @@ def generate(model, device, *, sequence_type, sampler, steps, temperature,
     # ----------------------------------------------------------------------
     # Stage 3: reverse-diffusion loop
     # ----------------------------------------------------------------------
-    if sampler == 'd3pm':
-        # D3PM ancestral sampling. Init is the uniform prior (Stage 1 with
-        # sequence_type='random'). Each step: predict x0, then re-noise that
-        # prediction down to the next lower level via the model's OWN forward
-        # kernel (the D3PM corruptor called at a fixed t_val) so the next input
-        # is in-distribution. The final step emits the clean x0 prediction.
+    if sampler == 'ancestral':
+        # Ancestral sampling, generic over the forward kernel. Init is the
+        # uniform prior (Stage 1 with sequence_type='random'). Each step: predict
+        # x0, then re-noise that prediction down to the next lower level via the
+        # model's OWN forward kernel (`renoise_fn` at a fixed per-category t_val)
+        # so the next input is in-distribution. The conditioning schedule runs
+        # from `t_start` (the max t the kernel was trained on) down to ~0; the
+        # final step emits the clean x0 prediction.
         for step in range(steps):
-            t_hi = 1.0 - step / steps
+            t_hi = t_start * (1.0 - step / steps)
             idx, _ = predict(seq, t_hi, None)               # x0 prediction
             if step == steps - 1:
                 seq = idx                                   # clean output
             else:
-                t_lo = 1.0 - (step + 1) / steps
+                t_lo = t_start * (1.0 - (step + 1) / steps)
                 # re-noise the x0 prediction to the next lower level via the model's
-                # own forward kernel (corruptor at a fixed per-category t_val; this
-                # sampler uses the same level for all 4 categories).
+                # own forward kernel (same level for all 4 categories).
                 t_vec = [t_lo, t_lo, t_lo, t_lo]            # [pitch, vel, dur, time_shift]
-                seq = gc.D3PMGaussianCorruption(idx, attn, match=match, t_val=t_vec)[0]
+                seq = renoise_fn(idx, attn, t_vec)
         return seq
     if sampler == 'confidence':
         # Absorbing-state reveal. Cumulative target reveal count grows linearly
@@ -174,6 +180,56 @@ def generate(model, device, *, sequence_type, sampler, steps, temperature,
     return seq
 
 
+def _detect_kernel(corruption_label: str, match_arg: str):
+    """Map a checkpoint's corruption-dir name to its ancestral re-noise kernel.
+
+    Returns a dict {renoise_fn, t_start, tag, desc} or None if the label isn't a
+    recognized gaussian corruptor (so the caller falls back to confidence/resample).
+
+    renoise_fn(idx, attn, t_vec) re-noises an x0 prediction to per-category levels
+    t_vec via that model's OWN forward corruptor. t_start is the top of the
+    conditioning schedule = the max t the kernel was trained on:
+      - dense D1/D2 and D3PM condition on t in [0,1)            -> t_start=1.0
+      - DiscreteGaussian (OG) conditions on normalized sigma in [0,0.5) -> t_start=0.5
+    """
+    if corruption_label.startswith("D3PMGaussianCorruption"):
+        detected = (corruption_label[len("D3PMGaussianCorruption_"):]
+                    if corruption_label.startswith("D3PMGaussianCorruption_") else None)
+        match = detected if match_arg == 'auto' else (None if match_arg == 'none' else match_arg)
+        return {
+            'renoise_fn': lambda idx, attn, tv: gc.D3PMGaussianCorruption(idx, attn, match=match, t_val=tv)[0],
+            't_start': 1.0,
+            'tag': f"ancestral-d3pm-{match or 'linear'}",
+            'desc': f"D3PM(match={match or 'linear'})",
+        }
+    # "OGDiscreteGaussianCorruption" is the current function/registry name;
+    # "DiscreteGaussianCorruption" is the legacy dir name from before the rename.
+    if corruption_label in ("OGDiscreteGaussianCorruption", "DiscreteGaussianCorruption"):
+        return {
+            'renoise_fn': lambda idx, attn, tv: gc.OGDiscreteGaussianCorruption(idx, attn, t_val=tv)[0],
+            't_start': 0.5,
+            'tag': "ancestral-OGdiscrete",
+            'desc': "OGDiscreteGaussian",
+        }
+    if corruption_label == "GaussianCorruptionDenseBase_D1":
+        return {
+            'renoise_fn': lambda idx, attn, tv: gc.GaussianCorruptionDenseBase(idx, attn, variant="D1", t_val=tv)[0],
+            't_start': 1.0,
+            'tag': "ancestral-D1",
+            'desc': "DenseD1",
+        }
+    if corruption_label.startswith("GaussianCorruptionDenseBase_D2_"):
+        dense_match = corruption_label[len("GaussianCorruptionDenseBase_D2_"):]  # 'mask'/'uniform'
+        return {
+            'renoise_fn': lambda idx, attn, tv: gc.GaussianCorruptionDenseBase(
+                idx, attn, variant="D2", match=dense_match, t_val=tv)[0],
+            't_start': 1.0,
+            'tag': f"ancestral-D2-{dense_match}",
+            'desc': f"DenseD2(match={dense_match})",
+        }
+    return None
+
+
 def main() -> None:
     # TODO (ablation, later): for the masked diffusion model, add MaskGIT-style
     # reveal options here as a controlled ablation -- e.g. --reveal {greedy,gumbel}
@@ -195,17 +251,17 @@ def main() -> None:
                              "'random' = random in-category tokens (default: masked).")
     parser.add_argument('--sampler', type=str, default=None,
                         # Confidence commits to keeping the top n most confident predictions each time-step,
-                        # resample re-samples the whole input each step, d3pm does proper D3PM ancestral
+                        # resample re-samples the whole input each step, ancestral does proper ancestral
                         # sampling (predict x0, re-noise via the model's own forward kernel).
-                        choices=['confidence', 'resample', 'd3pm'],
-                        help="Reverse-process sampler. Default: 'd3pm' for "
-                             "D3PMGaussianCorruption checkpoints, else auto-pairs to "
-                             "sequence_type (masked->confidence, random->resample).")
+                        choices=['confidence', 'resample', 'ancestral'],
+                        help="Reverse-process sampler. Default: 'ancestral' for any gaussian "
+                             "checkpoint (D3PM / DiscreteGaussian / dense D1,D2), else auto-pairs "
+                             "to sequence_type (masked->confidence, random->resample).")
     parser.add_argument('--match', type=str, default='auto',
                         choices=['auto', 'none', 'mask', 'uniform'],
-                        help="D3PM schedule for the 'd3pm' sampler: which forward-kernel "
-                             "schedule the model was trained with. 'auto' detects it from "
-                             "the checkpoint directory name (default).")
+                        help="D3PM schedule override for the 'ancestral' sampler on a D3PM "
+                             "checkpoint. 'auto' detects it from the checkpoint directory name "
+                             "(default). Ignored for non-D3PM kernels.")
     parser.add_argument('--steps', type=int, default=50,
                         help='Number of denoising steps (default: 50).')
     parser.add_argument('--temperature', type=float, default=1.0,
@@ -225,35 +281,38 @@ def main() -> None:
     if args.seed is not None:
         torch.manual_seed(args.seed)
 
-    # Detect the corruptor / D3PM match mode from the checkpoint directory layout
-    # (saved_models/<size>/<corruption_label>/<name>.pt). This is the "safe default":
-    # the sampler/schedule come from the model's own training corruptor.
+    # Detect the corruptor kernel from the checkpoint directory layout
+    # (saved_models/<size>/<corruption_label>/<name>.pt). This is the "safe
+    # default": the sampler re-noises via the model's OWN forward kernel, with
+    # the schedule (D3PM `match`, dense `variant`) read from the directory name.
     ckpt = Path(args.checkpoint)
     corruption_label = ckpt.parent.name
-    is_d3pm = corruption_label.startswith("D3PMGaussianCorruption")
-    detected_match = None
-    if corruption_label.startswith("D3PMGaussianCorruption_"):
-        detected_match = corruption_label[len("D3PMGaussianCorruption_"):]  # 'mask'/'uniform'
+    kernel = _detect_kernel(corruption_label, args.match)  # None for non-gaussian kernels
 
-    # resolve the D3PM match (forward-kernel schedule)
-    match = detected_match if args.match == 'auto' else (None if args.match == 'none' else args.match)
-
-    # resolve the sampler: explicit > d3pm for D3PM checkpoints > sequence_type default
+    # resolve the sampler: explicit > ancestral for gaussian checkpoints > sequence_type default
     if args.sampler is not None:
         sampler = args.sampler
-    elif is_d3pm:
-        sampler = 'd3pm'
+    elif kernel is not None:
+        sampler = 'ancestral'
     else:
         sampler = _DEFAULT_SAMPLER[args.sequence_type]
 
-    # the d3pm sampler always starts from the uniform prior
+    if sampler == 'ancestral' and kernel is None:
+        raise SystemExit(
+            f"--sampler ancestral needs a recognized gaussian kernel, but the checkpoint "
+            f"dir '{corruption_label}' isn't one (D3PM / DiscreteGaussian / dense D1,D2).")
+
+    renoise_fn = kernel['renoise_fn'] if kernel else None
+    t_start = kernel['t_start'] if kernel else 1.0
+
+    # the ancestral sampler always starts from the uniform prior
     sequence_type = args.sequence_type
-    if sampler == 'd3pm' and sequence_type != 'random':
-        print(">> Note: d3pm sampler uses the uniform prior; forcing sequence_type='random'.")
+    if sampler == 'ancestral' and sequence_type != 'random':
+        print(">> Note: ancestral sampler uses the uniform prior; forcing sequence_type='random'.")
         sequence_type = 'random'
-    if sampler != 'd3pm' and is_d3pm:
-        print(f">> Note: using '{sampler}' sampler on a D3PM checkpoint (not the matched "
-              f"'d3pm' ancestral sampler); results may be unreliable.")
+    if sampler != 'ancestral' and kernel is not None:
+        print(f">> Note: using '{sampler}' sampler on a gaussian checkpoint (not the matched "
+              f"'ancestral' sampler that re-noises via its own kernel); results may be unreliable.")
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f">> Device: {device}")
@@ -266,9 +325,10 @@ def main() -> None:
     # Sequence length is the model's context length; tuplets = length // 4.
     seq_len = cfg.length
     assert seq_len % 4 == 0, f"model length {seq_len} is not a multiple of 4"
-    match_str = match if sampler == 'd3pm' else 'n/a'
+    kernel_str = kernel['desc'] if (sampler == 'ancestral' and kernel) else 'n/a'
     print(f">> Loaded: {args.checkpoint}  |  seq_len={seq_len}  |  steps={args.steps}  "
-          f"|  sampler={sampler}  |  match={match_str}  |  temp={args.temperature}  |  n={args.num_samples}")
+          f"|  sampler={sampler}  |  kernel={kernel_str}  |  t_start={t_start}  "
+          f"|  temp={args.temperature}  |  n={args.num_samples}")
 
     # Mirror the model directory layout under saved_models/. A checkpoint at
     # saved_models/<size>/<corruption_type>/<name>.pt has its generations saved
@@ -284,7 +344,7 @@ def main() -> None:
             model, device,
             sequence_type=sequence_type, sampler=sampler, steps=args.steps,
             temperature=args.temperature, num_samples=args.num_samples, seq_len=seq_len,
-            match=match,
+            renoise_fn=renoise_fn, t_start=t_start,
         )
 
         # ------------------------------------------------------------------
@@ -294,7 +354,7 @@ def main() -> None:
             tokens = tokenizer.decode(seq[b].tolist())
             lines = [' '.join(tokens[i:i + 4]) for i in range(0, len(tokens), 4)]
             text = '\n'.join(lines) + '\n'
-            tag = f"d3pm-{match or 'linear'}" if sampler == 'd3pm' else f"{sequence_type}_{sampler}"
+            tag = kernel['tag'] if sampler == 'ancestral' else f"{sequence_type}_{sampler}"
             out_name = f"gen_{tag}_{args.steps}steps_{uuid.uuid4().hex[:8]}.txt"
             out_path = out_dir / out_name
             with open(out_path, 'w') as f:

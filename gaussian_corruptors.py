@@ -9,7 +9,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 
-def OGDiscreteGaussianCorruption(batch, attention_masks):
+def OGDiscreteGaussianCorruption(batch, attention_masks, t_val=None):
     batch_size = batch.shape[0]
 
     # hyperparameter: gaussian_standard_deviations
@@ -63,10 +63,21 @@ def OGDiscreteGaussianCorruption(batch, attention_masks):
     # pair, where the per-category upper bound is just the size of the
     # corruptable id range, i.e. `category_maxs - category_starts`.
     # Note: torch.rand is uniform sampling
-    gaussian_standard_deviations = (
-        torch.rand(batch_size, category_starts.numel(), device=batch.device)
-        * ((category_maxs - category_starts)/2).float()
-    )  # shape: [batch_size, 4]
+    category_width = (category_maxs - category_starts).float()  # shape: [4]
+    if t_val is not None:
+        # Reverse-sampler path: corrupt at GIVEN per-category levels instead of
+        # random ones. t_val is the conditioning value the model sees, i.e. the
+        # normalized std returned below (= sigma / category_width), so we invert
+        # that: sigma = t_val * category_width. Accepts [4]/[1,4] (broadcast over
+        # the batch) or a scalar.
+        norm_std = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
+        norm_std = norm_std.reshape(1, -1).expand(batch_size, category_starts.numel()).contiguous()
+        gaussian_standard_deviations = norm_std * category_width
+    else:
+        gaussian_standard_deviations = (
+            torch.rand(batch_size, category_starts.numel(), device=batch.device)
+            * (category_width / 2)
+        )  # shape: [batch_size, 4]
 
     # Sample from a gaussian at every position in the sequence, then we scale each 
     # sample by the std for the catagory of that position.
@@ -113,7 +124,7 @@ def OGDiscreteGaussianCorruption(batch, attention_masks):
     # Normalize the std deviations to [0, 1) before returning. This way these can be used
     # as t values for feeding the model.
     normalized_gaussian_standard_deviations = (
-        gaussian_standard_deviations / (category_maxs - category_starts).float()
+        gaussian_standard_deviations / category_width
     )
 
     # Finally, we return:
@@ -256,7 +267,7 @@ def solve_std_info(t, match="mask"):
     return torch.exp(H_target - log_norm)
 
 
-def GaussianCorruptionDenseBase(batch, attention_masks, variant = "D1", match = None):
+def GaussianCorruptionDenseBase(batch, attention_masks, variant = "D1", match = None, t_val=None):
     batch_size = batch.shape[0]
 
     # hyperparameter: gaussian_standard_deviations
@@ -304,7 +315,14 @@ def GaussianCorruptionDenseBase(batch, attention_masks, variant = "D1", match = 
     # one below its category's `min`).
     valid = attention_masks.bool() & (batch >= min_bounds) & (batch <= max_bounds)  # shape: [batch_size, seq_len], dtype: bool
 
-    time_step = torch.rand(batch_size, category_starts.numel(), device=batch.device) # shape: [batch_size, 4]
+    # time_step is the conditioning t the model sees. Random per (sample,
+    # category) for training; or the GIVEN per-category levels for the reverse
+    # sampler (t_val: [4]/[1,4] broadcast over the batch, or a scalar).
+    if t_val is not None:
+        time_step = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
+        time_step = time_step.reshape(1, -1).expand(batch_size, category_starts.numel()).contiguous()
+    else:
+        time_step = torch.rand(batch_size, category_starts.numel(), device=batch.device) # shape: [batch_size, 4]
     # Determine std based on which dense gaussian varint is being used:
     #   D1: generate uniform time-step, then get the associated gaussian such that the prob of a given token
     #   being corrupted matches the equvilent time step for uniform/masking corruption.

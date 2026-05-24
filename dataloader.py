@@ -108,7 +108,7 @@ class SymbolicMusicDataloader(DataLoader):
 # Smoke test
 # ---------------------------------------------------------------------------
 if __name__ == '__main__':
-    import corruptors
+    import gaussian_corruptors
 
     # point at your actual data root
     dataset = SymbolicMusicDataset("./data/textro/test")
@@ -119,9 +119,9 @@ if __name__ == '__main__':
         num_workers=0,
         drop_last=False, # Use for train not otherwise
         pin_memory=torch.cuda.is_available(),
-        corruptor=corruptors.DiscreteGaussianCorruption,
+        corruptor=gaussian_corruptors.OGDiscreteGaussianCorruption,
     )
     batch = next(iter(loader))
     print(batch['input_ids'].shape,    batch['attention_mask'].shape)
-    print(batch['corrupt_ids'].shape,  batch['t_val'].shape)
+    print(batch['corrupt_ids'].shape,  batch['t_vals'].shape)
     print(batch['t_vals'])
