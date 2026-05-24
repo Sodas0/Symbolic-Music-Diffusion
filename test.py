@@ -502,9 +502,18 @@ def main() -> None:
             for subset in ('all', 'changed'):
                 for attr_name in ('pitch', 'velocity', 'duration', 'time_shift'):
                     s = results[subset][attr_name]
-                    flat[f"run{i+1}/{subset}/{attr_name}/mean_dist"] = s['mean_dist']
-                    flat[f"run{i+1}/{subset}/{attr_name}/accuracy"]  = s['accuracy']
-            wandb.log(flat)
+                    flat[f"runs/{subset}/{attr_name}/mean_dist"] = s['mean_dist']
+                    flat[f"runs/{subset}/{attr_name}/accuracy"]  = s['accuracy']
+                for cat_id, (attr_name, _) in _ATTR.items():
+                    cm  = conf_matrices[subset][cat_id]
+                    # log1p + normalize so off-diagonal structure is visible
+                    img = np.log1p(cm).astype(np.float32)
+                    if img.max() > 0:
+                        img /= img.max()
+                    flat[f"runs/{subset}/{attr_name}/confusion"] = wandb.Image(
+                        img, caption=f"{attr_name} {subset} run {i + 1}"
+                    )
+            wandb.log(flat, step=i + 1)
 
     if args.runs > 1:
         print_aggregated(all_results)
@@ -519,6 +528,14 @@ def main() -> None:
                     agg[f"agg/{subset}/{attr_name}/mean_dist_std"]  = float(np.std(dists))
                     agg[f"agg/{subset}/{attr_name}/accuracy_mean"]  = float(np.mean(accs))
                     agg[f"agg/{subset}/{attr_name}/accuracy_std"]   = float(np.std(accs))
+                for cat_id, (attr_name, _) in _ATTR.items():
+                    summed = sum(cm[subset][cat_id] for cm in all_conf_matrices)
+                    img    = np.log1p(summed).astype(np.float32)
+                    if img.max() > 0:
+                        img /= img.max()
+                    agg[f"agg/{subset}/{attr_name}/confusion"] = wandb.Image(
+                        img, caption=f"{attr_name} {subset} aggregate ({len(all_results)} runs)"
+                    )
             wandb.log(agg)
 
     if log:

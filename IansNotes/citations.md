@@ -55,3 +55,54 @@ Showed the noise schedule can be learned to maximize the ELBO. Cited in the D5 m
 
 **DDPM — Ho et al. 2020** ([arxiv 2006.11239](https://arxiv.org/abs/2006.11239))
 Foundational continuous diffusion paper. Background context only — referenced in D5 for the importance-weighted-training framing.
+
+## Music papers don't use Gaussians
+
+Survey of symbolic-music diffusion papers establishing that **no prior symbolic-music diffusion work uses a discretized-Gaussian / ordinal *token* transition kernel** (D3PM-Gauss). The field splits cleanly into (1) *discrete-token* music diffusion, which uses absorbing/masking, uniform/multinomial, VQ, or simplex kernels — never the ordinal Gaussian; and (2) *continuous-space* music diffusion, which does use Gaussian noise, but in a continuous pianoroll/latent space where Gaussian is the native choice — **not** as a discretized ordinal kernel over token ids. This is the gap our discretized-Gaussian-on-ordinal-tokens approach occupies. (Searches: May 2026.)
+
+### Discrete-token music diffusion (no ordinal-Gaussian kernel)
+
+**SCHmUBERT — Plasser, Peter & Widmer 2023** ([arxiv 2305.09489](https://arxiv.org/abs/2305.09489), IJCAI; [code](https://github.com/plassma/symbolic-music-discrete-diffusion))
+The flagship discrete-diffusion symbolic-music paper, and the closest prior work to ours. Uses the **absorbing-state (masking)** D3PM formulation (loss on masked tokens, re-weighted per step) — explicitly *not* the discretized-Gaussian kernel, despite operating on ordinal pitch/time tokens.
+
+**VQ Discrete Diffusion for composer style — 2023** ([arxiv 2310.14044](https://arxiv.org/abs/2310.14044))
+Discrete diffusion over **VQ codebook indices** (pianoroll → VQ tokens). The token space is learned/categorical, not ordinal, so a Gaussian kernel is inapplicable; uses multinomial/mask-style corruption.
+
+**SYMPLEX — 2024** ([arxiv 2405.12666](https://arxiv.org/abs/2405.12666))
+**Simplex diffusion** with vocabulary priors — continuous diffusion on the probability simplex over the token vocabulary, not a discretized ordinal-Gaussian token kernel.
+
+**Token-based Audio Inpainting via Discrete Diffusion — 2025** ([arxiv 2507.08333](https://arxiv.org/abs/2507.08333))
+Discrete diffusion over (audio) neural codec tokens; masking-style corruption. Adjacent rather than symbolic, but same kernel family — not ordinal Gaussian.
+
+**Deterministic discrete diffusion for melodic continuation — 2025** ([Automatika](https://www.tandfonline.com/doi/full/10.1080/00051144.2025.2591993))
+Discrete-token melodic continuation via (deterministic) discrete diffusion; absorbing/uniform-style, not ordinal Gaussian.
+
+**Efficient Long-Sequence Diffusion for Symbolic Music — 2026** ([arxiv 2603.00576](https://arxiv.org/abs/2603.00576))
+Long-sequence symbolic-music diffusion; token-based, no ordinal-Gaussian kernel.
+
+### Continuous-space music diffusion (Gaussian noise, but NOT a discrete ordinal kernel)
+
+These *do* use Gaussian noise — the point to flag — but the noise lives in a continuous pianoroll-image or VAE-latent space, so it is standard continuous DDPM, **not** a discretized-Gaussian transition matrix over ordinal token ids. They are the continuous-relaxation alternative to our approach, not instances of it.
+
+**Mittal et al. 2021 — Symbolic Music Generation with Diffusion Models** ([arxiv 2103.16091](https://arxiv.org/abs/2103.16091))
+Continuous Gaussian diffusion over **MusicVAE latent** sequences.
+
+**Polyffusion — 2023** ([arxiv 2307.10304](https://arxiv.org/abs/2307.10304))
+Continuous Gaussian (UNet/latent) diffusion on **image-like pianorolls** with chord/texture controls.
+
+**DiffuseRoll — 2023** ([arxiv 2303.07794](https://arxiv.org/abs/2303.07794))
+Continuous-domain pianoroll diffusion, multi-track/multi-category.
+
+**Atassi 2023 — Generating Symbolic Music using Diffusion Models** ([arxiv 2303.08385](https://arxiv.org/abs/2303.08385))
+Continuous pianoroll diffusion.
+
+**Non-Differentiable Rule-Guided Diffusion (SCG) — 2024** ([arxiv 2402.14285](https://arxiv.org/abs/2402.14285))
+Continuous pianoroll diffusion with plug-in rule guidance.
+
+**Mamba-Diffusion w/ Learnable Wavelet — 2025** ([arxiv 2505.03314](https://arxiv.org/abs/2505.03314))
+Continuous 2-channel pianoroll diffusion.
+
+**SSM-based Symbolic Music Diffusion — 2025** ([arxiv 2507.20128](https://arxiv.org/html/2507.20128v1))
+Structured-state-space diffusion backbone; continuous representation.
+
+**Takeaway:** the discretized-Gaussian ordinal *token* kernel is unused in symbolic music — discrete-token works chose masking/uniform/VQ, continuous works went Gaussian-in-continuous-space. So our approach is genuinely under-explored *for music*, but note (a) MD4 ([arxiv 2406.04329](https://arxiv.org/abs/2406.04329)) reports D3PM-Gauss is *beaten by plain masking even on images*, and (b) the modern way to inject ordinal/similarity structure is continuous augmentation (CADD, [arxiv 2510.01329](https://arxiv.org/abs/2510.01329)) or metric/OT paths, not a fixed Gaussian transition matrix — so the "no one used it for music" gap is partly a gap of demonstrated value, not just of attempt.
