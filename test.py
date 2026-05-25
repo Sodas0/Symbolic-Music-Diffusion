@@ -23,6 +23,7 @@ import model as model_lib
 import tokenizer
 import dataloader
 import corruptors
+import gaussian_corruptors
 
 try:
     import wandb
@@ -34,9 +35,9 @@ WANDB_PROJECT = "symbolic-music-diffusion"
 WANDB_ENTITY  = "symbolic-music-diffusion"
 
 _CORRUPTORS = {
-    'DiscreteGaussianCorruption': corruptors.DiscreteGaussianCorruption,
-    'MaskingCorruption':          corruptors.MaskingCorruption,
-    'UniformCorruption':          corruptors.UniformCorruption,
+    'GaussianCorruptionDenseBase': gaussian_corruptors.GaussianCorruptionDenseBase,
+    'MaskingCorruption':           corruptors.MaskingCorruption,
+    'UniformCorruption':           corruptors.UniformCorruption,
 }
 
 
@@ -120,7 +121,7 @@ def evaluate(
     device:      torch.device,
     batch_size:  int = 32,
     num_workers: int = 2,
-    corruptor       = corruptors.DiscreteGaussianCorruption,
+    corruptor       = gaussian_corruptors.GaussianCorruptionDenseBase,
 ) -> dict:
     """Run the model on the test set; return per-attribute metric dicts.
 
@@ -410,7 +411,7 @@ def main() -> None:
     parser.add_argument('--batch_size',  type=int, default=32)
     parser.add_argument('--num_workers', type=int, default=2)
     parser.add_argument(
-        '--corruptor', type=str, default='DiscreteGaussianCorruption',
+        '--corruptor', type=str, default='GaussianCorruptionDenseBase',
         choices=list(_CORRUPTORS.keys()),
         help='Corruption method to apply during evaluation (default: DiscreteGaussianCorruption)',
     )

@@ -47,7 +47,9 @@ python test.py \
     --test_dir data/textro/test \
     --batch_size 256 \
     --num_workers 4 \
-    --corruptor UniformCorruption
+    --corruptor UniformCorruption \
+    --runs 10 \
+    --wandb
 
 --- Option 5: Log results to wandb ---
 
@@ -91,7 +93,7 @@ ARGUMENTS EXPLAINED
 --corruptor     Which corruption to apply during evaluation.
                 Must match what the model was trained with, otherwise
                 the eval is comparing apples to oranges.
-                Options: DiscreteGaussianCorruption (default)
+                Options: GaussianCorruptionDenseBase (default)
                          MaskingCorruption
                          UniformCorruption
 
