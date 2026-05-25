@@ -19,6 +19,9 @@ pretty_midi
 # --- utilities --------------------------------------------------------------
 tqdm
 
+# --- plotting (test.py logs mean±std bar charts to wandb when --runs > 1) ----
+matplotlib
+
 # --- optional, used only by model_comp.py (stubbed if missing, but cheap) ---
 omegaconf
 huggingface_hub

@@ -310,9 +310,11 @@ def main(train_config, model_config, model_size):
 
 
 _CORRUPTORS = {
-  'GaussianCorruptionDenseBase': gaussian_corruptors.GaussianCorruptionDenseBase,
-  'MaskingCorruption':           corruptors.MaskingCorruption,
-  'UniformCorruption':           corruptors.UniformCorruption,
+  'GaussianCorruptionDenseBase':  gaussian_corruptors.GaussianCorruptionDenseBase,
+  'OGDiscreteGaussianCorruption': gaussian_corruptors.OGDiscreteGaussianCorruption,
+  'D3PMGaussianCorruption':       gaussian_corruptors.D3PMGaussianCorruption,
+  'MaskingCorruption':            corruptors.MaskingCorruption,
+  'UniformCorruption':            corruptors.UniformCorruption,
 }
 
 if __name__ == '__main__':
@@ -328,7 +330,10 @@ if __name__ == '__main__':
                            '(e.g. D1, D2 for GaussianCorruptionDenseBase). Default: None.')
   parser.add_argument('--corruptor_sub_variant', type=str, default=None,
                       help='Optional corruptor sub-variant; forwarded as match=... when set '
-                           '(e.g. mask, uniform for D2). Default: None.')
+                           '(e.g. mask, uniform for D2; mask, uniform for D3PMGaussianCorruption '
+                           'to H-match its schedule -- leave unset for D3PM linear-beta). '
+                           'Note: do NOT set --corruptor_variant for D3PMGaussianCorruption '
+                           '(it has no variant arg). Default: None.')
   parser.add_argument('--epochs',        type=int,   default=TrainConfig.epochs)
   parser.add_argument('--batch_size',    type=int,   default=TrainConfig.batch_size)
   parser.add_argument('--lr',            type=float, default=TrainConfig.lr)

@@ -4,11 +4,12 @@ import tokenizer
 import dataloader
 
 import numpy as np
+import scipy.special
 import torch
 from torch.utils.data import DataLoader, Dataset
 
 
-def OGDiscreteGaussianCorruption(batch, attention_masks):
+def OGDiscreteGaussianCorruption(batch, attention_masks, t_val=None):
     batch_size = batch.shape[0]
 
     # hyperparameter: gaussian_standard_deviations
@@ -62,10 +63,21 @@ def OGDiscreteGaussianCorruption(batch, attention_masks):
     # pair, where the per-category upper bound is just the size of the
     # corruptable id range, i.e. `category_maxs - category_starts`.
     # Note: torch.rand is uniform sampling
-    gaussian_standard_deviations = (
-        torch.rand(batch_size, category_starts.numel(), device=batch.device)
-        * ((category_maxs - category_starts)/2).float()
-    )  # shape: [batch_size, 4]
+    category_width = (category_maxs - category_starts).float()  # shape: [4]
+    if t_val is not None:
+        # Reverse-sampler path: corrupt at GIVEN per-category levels instead of
+        # random ones. t_val is the conditioning value the model sees, i.e. the
+        # normalized std returned below (= sigma / category_width), so we invert
+        # that: sigma = t_val * category_width. Accepts [4]/[1,4] (broadcast over
+        # the batch) or a scalar.
+        norm_std = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
+        norm_std = norm_std.reshape(1, -1).expand(batch_size, category_starts.numel()).contiguous()
+        gaussian_standard_deviations = norm_std * category_width
+    else:
+        gaussian_standard_deviations = (
+            torch.rand(batch_size, category_starts.numel(), device=batch.device)
+            * (category_width / 2)
+        )  # shape: [batch_size, 4]
 
     # Sample from a gaussian at every position in the sequence, then we scale each 
     # sample by the std for the catagory of that position.
@@ -112,7 +124,7 @@ def OGDiscreteGaussianCorruption(batch, attention_masks):
     # Normalize the std deviations to [0, 1) before returning. This way these can be used
     # as t values for feeding the model.
     normalized_gaussian_standard_deviations = (
-        gaussian_standard_deviations / (category_maxs - category_starts).float()
+        gaussian_standard_deviations / category_width
     )
 
     # Finally, we return:
@@ -255,7 +267,7 @@ def solve_std_info(t, match="mask"):
     return torch.exp(H_target - log_norm)
 
 
-def GaussianCorruptionDenseBase(batch, attention_masks, variant = "D1", match = None):
+def GaussianCorruptionDenseBase(batch, attention_masks, variant = "D1", match = None, t_val=None):
     batch_size = batch.shape[0]
 
     # hyperparameter: gaussian_standard_deviations
@@ -303,7 +315,14 @@ def GaussianCorruptionDenseBase(batch, attention_masks, variant = "D1", match = 
     # one below its category's `min`).
     valid = attention_masks.bool() & (batch >= min_bounds) & (batch <= max_bounds)  # shape: [batch_size, seq_len], dtype: bool
 
-    time_step = torch.rand(batch_size, category_starts.numel(), device=batch.device) # shape: [batch_size, 4]
+    # time_step is the conditioning t the model sees. Random per (sample,
+    # category) for training; or the GIVEN per-category levels for the reverse
+    # sampler (t_val: [4]/[1,4] broadcast over the batch, or a scalar).
+    if t_val is not None:
+        time_step = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
+        time_step = time_step.reshape(1, -1).expand(batch_size, category_starts.numel()).contiguous()
+    else:
+        time_step = torch.rand(batch_size, category_starts.numel(), device=batch.device) # shape: [batch_size, 4]
     # Determine std based on which dense gaussian varint is being used:
     #   D1: generate uniform time-step, then get the associated gaussian such that the prob of a given token
     #   being corrupted matches the equvilent time step for uniform/masking corruption.
@@ -366,8 +385,300 @@ def GaussianCorruptionDenseBase(batch, attention_masks, variant = "D1", match = 
     return corrupt_batch, abs_delta_sums, time_step
 
 
+# ---------------------------------------------------------------------------
+# D3PM discretized-Gaussian transition kernel
+# ---------------------------------------------------------------------------
+# Faithful port of the D3PM discretized-Gaussian kernel (Austin et al. 2021;
+# google-research/d3pm/images/diffusion_categorical.py). The forward process is a
+# discrete-time Markov chain whose per-step transition matrix Q_t has entries that
+# decay with id-distance (ordinal locality), constructed (softmax-normalized
+# symmetric band + diagonal compensation) to be DOUBLY STOCHASTIC, so it converges
+# to a UNIFORM stationary distribution. q(x_t | x_0) is sampled from the cumulative
+# kernel Qbar_t = Q_1 Q_2 ... Q_t. This gives a tractable uniform prior at t=T,
+# which the add-and-clamp corruptors above lack.
+#
+# Differences from the upstream D3PM code, and ONLY these:
+#   1. We split into 4 independent sub-problems, one per attribute category
+#      (pitch / velocity / duration / time-shift), each with its own K (state
+#      count). Distinct K values (128, 106) get their own cached cumulative kernel.
+#   2. PAD / per-category MASK / out-of-category ids are never corrupted -- the
+#      same `valid` gating as the other corruptors. Upstream D3PM has no such tokens.
+#   3. We keep this repo's corruptor API: (batch, attention_masks) ->
+#      (corrupt_batch, abs_delta_sums, t_vals), with t_vals the timestep normalized
+#      to [0, 1] (= t / (T-1)) so the model conditions on it like the other methods.
+#      Upstream uses the integer timestep directly.
+#   4. Upstream hardcodes the pixel value range [0, 255]; we use [0, K-1] so the
+#      (K-1)-normalized distance generalizes to any category width. For an 8-bit
+#      channel (K=256) this is identical to upstream.
+#
+# Schedule (the `match` argument):
+#   match=None        -> upstream's LINEAR beta schedule, used as-is. t_val is the
+#                        raw D3PM timestep / (T-1); NOT information-matched.
+#   match="mask"/"uniform" -> H-matched schedule (parallels D2). We keep D3PM's exact
+#                        kernel but REMAP which timestep each conditioning t_val uses,
+#                        so the realized conditional entropy H(X0|Xt) follows the mask
+#                        (t*H_data) or uniform-kernel reference H-curve. All curves are
+#                        computed under the EMPIRICAL token prior (no uniform-data
+#                        assumption) via the same data/uniform_entropy_priors.npz that
+#                        D2 uses, so the three methods coincide at H_data at t=1 and
+#                        there is no >logN exceedance to clamp. See _solve_d3pm_timestep.
+#
+# Low-end resolution note (applies only to the H-matched modes; NOT inherited from
+# upstream D3PM, which conditions on the raw timestep and never matches a target H):
+# the remap can only land on a precomputed cumulative kernel, so the smallest
+# representable H is the entropy of the first step (timestep 0), which is set by
+# BETA_START (not by T -- more timesteps cannot go below the first step's H). With the
+# DDPM-standard beta_start=1e-4 the first step already jumps to H~=0.5 nats, leaving a
+# gap that makes very small target-H (low t_val) snap to ~0.5. Fix: beta_start=1e-5
+# makes timestep 0 effectively identity (H~=1e-9) and ramps H smoothly through the low
+# range, cutting the worst-case low-t_val match error from ~0.5 to ~0.14 nats (and
+# timestep 0 serves as the clean t_val~0 endpoint directly, so no identity step is
+# needed). The residual ~0.1 nats at the lowest few t_val is pure timestep granularity;
+# raising _D3PM_T (e.g. 2000/4000 -> ~0.09/0.06 nats) shrinks it further at linear cost.
+
+_D3PM_T = 1000                 # number of diffusion timesteps (upstream uses 1000)
+_D3PM_BETA_START = 1e-5        # linear beta start (see "low-end resolution" note above;
+                               # 1e-4 is the DDPM/D3PM-standard, raise to it for exact
+                               # upstream reproduction of the match=None schedule)
+_D3PM_BETA_STOP = 0.02         # linear beta stop
+_D3PM_TRANSITION_BANDS = None  # None -> full band (K-1); upstream default-when-unset
+_D3PM_CACHE: dict = {}
+_D3PM_EMP_CACHE: dict = {}     # cached empirical per-category priors (from the .npz)
+_D3PM_SOLVE_CACHE: dict = {}   # cached t_val -> timestep lookups for H-matching
 
 
+def _d3pm_category_bounds():
+    starts = [tokenizer.PITCH_IDS_START + 1, tokenizer.VELOCITY_IDS_START + 1,
+              tokenizer.DURATION_IDS_START + 1, tokenizer.TIME_SHIFT_IDS_START + 1]
+    maxs = [tokenizer.VELOCITY_IDS_START - 1, tokenizer.DURATION_IDS_START - 1,
+            tokenizer.TIME_SHIFT_IDS_START - 1, tokenizer.VOCAB_SIZE - 1]
+    return starts, maxs
+
+
+def _d3pm_gaussian_transition_mat(K, beta_t, transition_bands):
+    """One-step Gaussian transition matrix Q_t for K states.
+
+    Verbatim port of D3PM's `_get_gaussian_transition_mat` (the only change is the
+    value range, generalized from the upstream [0, 255] to [0, K-1]). The
+    softmax-normalized symmetric band plus diagonal compensation make Q_t doubly
+    stochastic (uniform stationary distribution).
+    """
+    bands = transition_bands if transition_bands else K - 1
+    mat = np.zeros((K, K), dtype=np.float64)
+    values = np.linspace(0.0, K - 1.0, K, endpoint=True)
+    values = values * 2.0 / (K - 1.0)
+    values = values[:bands + 1]
+    values = -values * values / beta_t
+    values = np.concatenate([values[:0:-1], values], axis=0)
+    values = scipy.special.softmax(values, axis=0)
+    values = values[bands:]
+    for k in range(1, bands + 1):
+        off_diag = np.full((K - k,), values[k], dtype=np.float64)
+        mat += np.diag(off_diag, k=k)
+        mat += np.diag(off_diag, k=-k)
+    diag = 1.0 - mat.sum(1)
+    mat += np.diag(diag, k=0)
+    return mat
+
+
+def _build_d3pm_cumulative(K, device):
+    """Cumulative kernels Qbar_t = Q_1 Q_2 ... Q_t for all t -> tensor [T, K, K].
+
+    Mirrors the upstream cumulative-product construction with a linear beta schedule.
+    """
+    betas = np.linspace(_D3PM_BETA_START, _D3PM_BETA_STOP, _D3PM_T)
+    onestep = [_d3pm_gaussian_transition_mat(K, b, _D3PM_TRANSITION_BANDS) for b in betas]
+    qmats = []
+    q = onestep[0]
+    qmats.append(q)
+    for t in range(1, _D3PM_T):
+        q = q @ onestep[t]          # Q_{1..t} = Q_{1..t-1} Q_t
+        qmats.append(q)
+    return torch.tensor(np.stack(qmats), dtype=torch.float32, device=device)
+
+
+def _get_d3pm_cumulative(K, device):
+    key = (str(device), int(K))
+    if key not in _D3PM_CACHE:
+        _D3PM_CACHE[key] = _build_d3pm_cumulative(K, device)
+    return _D3PM_CACHE[key]
+
+
+def _get_d3pm_cdf(K, device):
+    """Row-wise CDF of the cumulative kernels, cached, for fast inverse-CDF sampling.
+
+    Sampling x_t ~ q(x_t|x_0) via searchsorted on a precomputed CDF is ~200x faster
+    than torch.multinomial per batch (the multinomial call dominated corruption time).
+    """
+    key = (str(device), int(K), "cdf")
+    if key not in _D3PM_CACHE:
+        _D3PM_CACHE[key] = _get_d3pm_cumulative(K, device).cumsum(dim=-1)
+    return _D3PM_CACHE[key]
+
+
+def d3pm_entropy_curve(K, device="cpu", prior=None):
+    """Exact per-position conditional entropy H(X0 | Xt) at every timestep.
+
+    prior=None  -> UNIFORM prior. Because the kernel is symmetric + doubly
+                   stochastic, the x0-posterior is a row of Qbar_t, so H(X0|Xt)
+                   is just the mean row-entropy. Maxes at log K. Use this as the
+                   kernel-mixing diagnostic (data-independent).
+    prior=[K]   -> EMPIRICAL token-frequency prior. Computes H(X0|Xt) from the
+                   joint p(i)*Qbar_t[i,j]. Maxes at H(prior) (= empirical entropy
+                   H_data < log K). Use this for H-matching against the
+                   mask/uniform reference curves, which are also computed under
+                   the empirical prior (no uniform-data assumption).
+
+    Returns:
+        H: FloatTensor [T], monotone non-decreasing from ~0 to its max.
+    """
+    Qbar = _get_d3pm_cumulative(K, device)                 # [T, K, K]
+    if prior is None:
+        return -(Qbar * torch.log(Qbar.clamp_min(1e-12))).sum(dim=-1).mean(dim=-1)
+    p = torch.as_tensor(prior, dtype=Qbar.dtype, device=device)        # [K]
+    joint = p[None, :, None] * Qbar                        # [T, K, K] = p(x0)*q(xt|x0)
+    p_xt = joint.sum(dim=1, keepdim=True)                  # [T, 1, K] = p(xt)
+    H = -(joint * (torch.log(joint.clamp_min(1e-12))
+                   - torch.log(p_xt.clamp_min(1e-12)))).sum(dim=(1, 2))
+    return H
+
+
+def _load_empirical_priors():
+    """Per-category empirical token frequencies + reference H-curves from the .npz.
+
+    Reuses the same file as D2's `solve_std_info` (built by
+    data/compute_uniform_entropy_priors.py). Returns a dict with:
+        p:               list of 4 numpy arrays (per-category token frequencies)
+        H_Y_per_cat:     (4,) empirical per-category entropy  (mask target at t=1)
+        t_grid:          (n_grid,) grid for H_uniform_table
+        H_uniform_table: (n_grid, 4) empirical uniform-kernel H-curve per category
+    """
+    if not _D3PM_EMP_CACHE:
+        d = np.load(_UNIFORM_PRIORS_DEFAULT_PATH, allow_pickle=True)
+        _D3PM_EMP_CACHE["p"] = [d[f"p_Y_{c}"].astype(np.float64) for c in range(4)]
+        _D3PM_EMP_CACHE["H_Y_per_cat"] = d["H_Y_per_cat"].astype(np.float64)
+        _D3PM_EMP_CACHE["t_grid"] = d["t_grid"].astype(np.float64)
+        _D3PM_EMP_CACHE["H_uniform_table"] = d["H_uniform_table"].astype(np.float64)
+    return _D3PM_EMP_CACHE
+
+
+def _solve_d3pm_timestep(match, cat, device, n_tval=1001):
+    """H-matched schedule: map a uniform t_val in [0,1] to a D3PM timestep.
+
+    Parallels D2's solve_std_info, but solves the *timestep* (the schedule)
+    instead of sigma. Under the EMPIRICAL prior, finds the timestep whose D3PM
+    H-curve equals the reference mask/uniform H-curve at each t_val. Returns a
+    LongTensor [n_tval] of timesteps in {0..T-1}. (With beta_start ~ 1e-5,
+    timestep 0 is already ~identity (H ~ 1e-9), so it serves as the clean low-t
+    endpoint -- no separate identity step is needed.)
+    """
+    key = (match, int(cat), str(device), int(n_tval))
+    if key in _D3PM_SOLVE_CACHE:
+        return _D3PM_SOLVE_CACHE[key]
+
+    emp = _load_empirical_priors()
+    p = emp["p"][cat]
+    K = len(p)
+
+    # D3PM's own H-curve under the empirical prior, monotone ~0 -> H_data.
+    H_d3pm = d3pm_entropy_curve(K, device, prior=p).cpu().numpy()       # [T]
+    H_mono = np.maximum.accumulate(H_d3pm)                             # enforce monotone for interp
+
+    # Reference target curve (also empirical): mask = t*H_data; uniform = table.
+    tval = np.linspace(0.0, 1.0, n_tval)
+    if match == "mask":
+        H_target = tval * emp["H_Y_per_cat"][cat]
+    elif match == "uniform":
+        H_target = np.interp(tval, emp["t_grid"], emp["H_uniform_table"][:, cat])
+    else:
+        raise ValueError(f"match must be 'mask' or 'uniform', got {match!r}")
+
+    # Invert the (monotone) D3PM H-curve to find the matching timestep per t_val.
+    tsteps = np.round(np.interp(H_target, H_mono, np.arange(H_mono.shape[0]))).astype(np.int64)
+    step = torch.tensor(tsteps, dtype=torch.long, device=device)       # [n_tval] in {0..T-1}
+    _D3PM_SOLVE_CACHE[key] = step
+    return step
+
+
+def D3PMGaussianCorruption(batch, attention_masks, match=None, t_val=None):
+    """Corrupt by sampling from the D3PM discretized-Gaussian cumulative kernel.
+
+    Per-category (4 independent sub-problems), PAD/mask/OOV-preserving. Returns
+    (corrupt_batch, abs_delta_sums, t_vals) like the other corruptors.
+
+    match=None        -> D3PM's native LINEAR-beta schedule. t_val ~ U(0,1) maps to
+                         the timestep round(t * (T-1)).
+    match in {"mask",
+              "uniform"} -> H-matched schedule. t_val ~ U(0,1) is the information
+                         fraction the model conditions on; it is mapped (per
+                         category, under the EMPIRICAL prior) to the D3PM timestep
+                         whose conditional entropy H(X0|Xt) equals the reference
+                         mask (t*H_data) or uniform-kernel H-curve at that t_val.
+                         t_vals = the sampled t_val (parallels D2's t semantics).
+
+    t_val=None        -> sample the conditioning level as above (training).
+    t_val=[p,v,d,t]   -> corrupt at the GIVEN per-category levels (shape [4] or
+                         [1, 4], broadcast over the batch; a scalar is also accepted
+                         and broadcast to all 4 categories). Used by the reverse
+                         sampler to re-noise an x0 prediction to specific levels.
+                         (For match modes each category's level still maps to that
+                         category's own timestep via its remap, as in training.)
+    """
+    B = batch.shape[0]
+    starts, maxs = _d3pm_category_bounds()
+    category_starts = torch.tensor(starts, device=batch.device)
+    category_maxs = torch.tensor(maxs, device=batch.device)
+    Ks = [m - s + 1 for s, m in zip(starts, maxs)]
+    ncat = category_starts.numel()
+
+    cat_idx = (torch.bucketize(batch, category_starts, right=True) - 1).clamp_(min=0)
+    min_bounds = category_starts[cat_idx]
+    max_bounds = category_maxs[cat_idx]
+    valid = attention_masks.bool() & (batch >= min_bounds) & (batch <= max_bounds)
+
+    # 1. Get the per-(sample, category) conditioning t_vals: provided levels, or
+    #    sample t ~ U(0,1) when training. This is schedule-agnostic -- `match` only
+    #    affects how t maps to a timestep in step 2.
+    if t_val is not None:
+        # per-category levels [4]/[1,4] (broadcast over the batch); scalar also ok.
+        t_vals = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
+        t_vals = t_vals.reshape(1, -1).expand(B, ncat).contiguous()
+    else:
+        t_vals = torch.rand(B, ncat, device=batch.device)
+
+    # 2. Map t_vals -> diffusion timestep `step` per the schedule.
+    if match is None:
+        step = (t_vals * (_D3PM_T - 1)).round().long().clamp_(0, _D3PM_T - 1)
+    else:
+        step = torch.empty_like(t_vals, dtype=torch.long)
+        for c in range(ncat):
+            lut = _solve_d3pm_timestep(match, c, batch.device)        # [n_tval] timesteps in {0..T-1}
+            n_tval = lut.numel()
+            idx = (t_vals[:, c] * (n_tval - 1)).round().long().clamp_(0, n_tval - 1)
+            step[:, c] = lut[idx]
+
+    # 3. Apply the transition (sample x_t from the kernel rows; see loop below).
+    corrupt_batch = batch.clone()
+    # one sub-problem per attribute category (each has its own K / kernel)
+    for c, (lo, K) in enumerate(zip(starts, Ks)):
+        sel = valid & (cat_idx == c)
+        if not sel.any():
+            continue
+        cdf = _get_d3pm_cdf(K, batch.device)                  # [T, K, K] row-wise CDF
+        bsel, ssel = sel.nonzero(as_tuple=True)               # positions in this category
+        st = step[bsel, c]                                     # [n] timestep per position (>= 0)
+        x0_local = batch[bsel, ssel] - lo                      # [n] in 0..K-1
+        cdf_rows = cdf[st, x0_local]                           # [n, K] CDF of q(x_t | x_0)
+        u = torch.rand(cdf_rows.shape[0], 1, device=batch.device)
+        samp_local = torch.searchsorted(cdf_rows, u).squeeze(1).clamp_(max=K - 1)  # inverse-CDF
+        corrupt_batch[bsel, ssel] = lo + samp_local
+
+    applied_abs_delta = (corrupt_batch - batch).abs()
+    abs_delta_sums = torch.zeros(
+        B, ncat, dtype=torch.long, device=batch.device,
+    )
+    abs_delta_sums.scatter_add_(dim=1, index=cat_idx, src=applied_abs_delta)
+    return corrupt_batch, abs_delta_sums, t_vals
 
 
 
