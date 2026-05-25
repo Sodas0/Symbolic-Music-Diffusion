@@ -31,6 +31,9 @@ CKPTS=(
     "saved_models/tiny/D3PMGaussianCorruption/DIT_epoch=61_val=3.2756.pt"
     "saved_models/tiny/D3PMGaussianCorruption_mask/DIT_epoch=55_val=1.5371.pt"
     "saved_models/tiny/D3PMGaussianCorruption_uniform/DIT_epoch=53_val=1.8004.pt"
+    "saved_models/tiny/GaussianCorruptionDenseBase_D1/DIT_epoch=56_val=1.1252.pt"
+    "saved_models/tiny/GaussianCorruptionDenseBase_D2_mask/DIT_epoch=41_val=1.4513.pt"
+    "saved_models/tiny/GaussianCorruptionDenseBase_D2_uniform/DIT_epoch=41_val=1.6655.pt"
     "saved_models/tiny/OGDiscreteGaussianCorruption/DIT_epoch=58_val=3.0012.pt"
 )
 
