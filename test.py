@@ -549,8 +549,9 @@ def main() -> None:
              'reproducible. If omitted, corruption is random each run.',
     )
     parser.add_argument(
-        '--wandb', action='store_true', default=False,
-        help='Log evaluation results to wandb (uses WANDB_PROJECT/WANDB_ENTITY in test.py).',
+        '--no_wandb', action='store_true', default=False,
+        help='Skip wandb logging (uses WANDB_PROJECT/WANDB_ENTITY in test.py). '
+             'wandb logging is ON by default, matching EMD_compare.py.',
     )
     parser.add_argument(
         '--output_dir', type=str, default=None,
@@ -586,15 +587,25 @@ def main() -> None:
     if device.type == 'cuda':
         print(f">> GPU:    {torch.cuda.get_device_name(0)}")
 
-    log = args.wandb and _WANDB_AVAILABLE
-    if args.wandb and not _WANDB_AVAILABLE:
+    log = (not args.no_wandb) and _WANDB_AVAILABLE
+    if (not args.no_wandb) and not _WANDB_AVAILABLE:
         print(">> wandb not installed — skipping logging. Run: pip install wandb")
     if log:
-        ckpt_name = Path(args.checkpoint).stem
+        # Match EMD_compare.py's run-name convention:
+        #   EMD_<size>_<label(gen_dir)>_vs_<label(ref_dir)>
+        # where _label joins a path's last two parts with '-'. Here the "gen"
+        # side is the checkpoint -- its parent corruptor dir + filename stem,
+        # which is exactly the label EMD builds for that model's generations
+        # (model_generated/<size>/<corruptor>/<ckpt_stem>) -- and the "ref" side
+        # is the test set. Only the prefix differs (eval_ instead of EMD_).
+        ckpt_path = Path(args.checkpoint)
+        gen_label = f"{ckpt_path.parent.name}-{ckpt_path.stem}"
+        ref_label = "-".join(Path(args.test_dir).resolve().parts[-2:])
+        run_name  = f"eval_{args.model_size}_{gen_label}_vs_{ref_label}"
         wandb.init(
             project = WANDB_PROJECT,
             entity  = WANDB_ENTITY,
-            name    = f"eval_{args.model_size}_{ckpt_name}",
+            name    = run_name,
             config  = {
                 "checkpoint":  args.checkpoint,
                 "model_size":  args.model_size,

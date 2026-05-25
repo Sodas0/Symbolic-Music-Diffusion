@@ -18,8 +18,9 @@
 # The corruptor is auto-detected from the checkpoint's directory name by test.py
 # (layout: saved_models/<size>/<corruptor_label>/<ckpt>.pt), so you only set the
 # path -- the same forward process the model was trained on is applied.
-# --model_size is likewise read from the path. Add any other flags (--runs,
-# --seed, --wandb, --output_dir, --corruptor, ...) in EXTRA_ARGS below.
+# --model_size is likewise read from the path. wandb logging is ON by default
+# (pass --no_wandb to disable). Add any other flags (--runs, --seed, --no_wandb,
+# --output_dir, --corruptor, ...) in EXTRA_ARGS below.
 
 # ----------------------------------------------------------------------------
 # EDIT THESE:
@@ -29,7 +30,8 @@ CKPT="saved_models/tiny/D3PMGaussianCorruption/DIT_epoch=61_val=3.2756.pt"
 
 # Optional extra flags passed straight to test.py (leave empty for defaults):
 EXTRA_ARGS=()
-# e.g. EXTRA_ARGS=(--runs 5 --seed 0 --wandb)
+# e.g. EXTRA_ARGS=(--runs 5 --seed 0)        # logs to wandb by default
+# e.g. EXTRA_ARGS=(--runs 5 --seed 0 --no_wandb)   # to skip wandb
 # ----------------------------------------------------------------------------
 
 # cd into the project + activate the conda env, but only on the cluster (these
