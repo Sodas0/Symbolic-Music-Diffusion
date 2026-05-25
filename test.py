@@ -23,6 +23,7 @@ import model as model_lib
 import tokenizer
 import dataloader
 import corruptors
+import gaussian_corruptors as gc
 
 try:
     import wandb
@@ -33,11 +34,57 @@ except ImportError:
 WANDB_PROJECT = "symbolic-music-diffusion"
 WANDB_ENTITY  = "symbolic-music-diffusion"
 
+# Registry for the optional manual `--corruptor` override. Mirrors train.py's
+# _CORRUPTORS so the same names work end-to-end. The default path does NOT use
+# this -- it auto-detects from the checkpoint directory via _detect_corruptor.
 _CORRUPTORS = {
-    'DiscreteGaussianCorruption': corruptors.DiscreteGaussianCorruption,
-    'MaskingCorruption':          corruptors.MaskingCorruption,
-    'UniformCorruption':          corruptors.UniformCorruption,
+    'GaussianCorruptionDenseBase':  gc.GaussianCorruptionDenseBase,
+    'OGDiscreteGaussianCorruption': gc.OGDiscreteGaussianCorruption,
+    'D3PMGaussianCorruption':       gc.D3PMGaussianCorruption,
+    'MaskingCorruption':            corruptors.MaskingCorruption,
+    'UniformCorruption':            corruptors.UniformCorruption,
 }
+
+
+def _detect_corruptor(corruption_label: str):
+    """Map a checkpoint's corruption-dir name to (corruptor, variant, sub_variant).
+
+    Checkpoints live at saved_models/<size>/<corruption_label>/<name>.pt, where
+    <corruption_label> is built by train.py's _corruptor_run_label as
+    '_'.join([corruptor.__name__, variant?, sub_variant?]). This inverts that so
+    test.py corrupts the test set with the SAME forward process the model was
+    trained on -- the eval-side analogue of generate.py's _detect_kernel (which
+    builds the ancestral re-noise kernel). `variant` is forwarded to the
+    dataloader as variant=, `sub_variant` as match=.
+
+    Returns (corruptor, variant, sub_variant), or None if the label isn't a
+    recognized corruptor (caller then asks for an explicit --corruptor).
+
+    No t_val is involved: the dataloader samples a random per-category corruption
+    level for every sequence, so across the whole test set the levels average out
+    in expectation -- exactly what we want for a denoising-quality eval.
+    """
+    # D3PM: optional sub-variant (mask/uniform) H-match; never a variant.
+    if corruption_label.startswith("D3PMGaussianCorruption"):
+        sub = (corruption_label[len("D3PMGaussianCorruption_"):]
+               if corruption_label.startswith("D3PMGaussianCorruption_") else None)
+        return (gc.D3PMGaussianCorruption, None, sub)
+    # Dense base: variant D1, or D2 with an optional sub-variant (mask/uniform).
+    if corruption_label == "GaussianCorruptionDenseBase_D1":
+        return (gc.GaussianCorruptionDenseBase, "D1", None)
+    if corruption_label.startswith("GaussianCorruptionDenseBase_D2"):
+        sub = (corruption_label[len("GaussianCorruptionDenseBase_D2_"):]
+               if corruption_label.startswith("GaussianCorruptionDenseBase_D2_") else None)
+        return (gc.GaussianCorruptionDenseBase, "D2", sub)
+    # OG add-and-clamp gaussian. "DiscreteGaussianCorruption" is the legacy dir
+    # name from before the rename to OGDiscreteGaussianCorruption (see generate.py).
+    if corruption_label in ("OGDiscreteGaussianCorruption", "DiscreteGaussianCorruption"):
+        return (gc.OGDiscreteGaussianCorruption, None, None)
+    if corruption_label == "MaskingCorruption":
+        return (corruptors.MaskingCorruption, None, None)
+    if corruption_label == "UniformCorruption":
+        return (corruptors.UniformCorruption, None, None)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -120,7 +167,9 @@ def evaluate(
     device:      torch.device,
     batch_size:  int = 32,
     num_workers: int = 2,
-    corruptor       = corruptors.DiscreteGaussianCorruption,
+    corruptor       = gc.D3PMGaussianCorruption,
+    corruptor_variant     = None,
+    corruptor_sub_variant = None,
 ) -> dict:
     """Run the model on the test set; return per-attribute metric dicts.
 
@@ -145,6 +194,8 @@ def evaluate(
         drop_last=False,
         pin_memory=(device.type == 'cuda'),
         corruptor=corruptor,
+        corruptor_variant=corruptor_variant,
+        corruptor_sub_variant=corruptor_sub_variant,
     )
 
     # category table – maps vocab id → category id
@@ -386,6 +437,63 @@ def save_aggregate(all_results: list, all_conf_matrices: list, output_dir: Path)
     print(f">> Saved aggregate results to {output_dir}")
 
 
+def meanstd_wandb_images(all_results: list, ckpt_label: str) -> dict:
+    """Build mean±std bar charts across runs and return {wandb_key: wandb.Image}.
+
+    Error bars are ±1 std over the `len(all_results)` runs. Two charts per subset:
+      - accuracy   : one grouped bar chart (shared 0-100% scale across attributes)
+      - mean_dist  : one subplot per attribute, since the units/scales differ
+                     (semitones / vel-units / seconds)
+    Logged alongside the scalar agg/* metrics so wandb auto-renders a panel that
+    shows both the mean (bar) and the spread (error bar). Returns {} if wandb or
+    matplotlib is unavailable (the scalar mean/std are still logged either way).
+    """
+    if not _WANDB_AVAILABLE:
+        return {}
+    try:
+        import matplotlib
+        matplotlib.use("Agg")  # headless: no display needed (cluster/CI safe)
+        import matplotlib.pyplot as plt
+    except Exception as e:  # pragma: no cover - depends on env
+        print(f">> matplotlib unavailable ({e}); skipping mean±std plots "
+              f"(scalar agg/* mean & std still logged).")
+        return {}
+
+    attrs = ['pitch', 'velocity', 'duration', 'time_shift']
+    units = {1: 'semitones', 2: 'vel units', 3: 'seconds', 4: 'seconds'}
+    n = len(all_results)
+    images = {}
+    for subset in ('all', 'changed'):
+        # ---- accuracy: single bar chart, shared 0-100% scale ----
+        acc_m = [float(np.mean([r[subset][a]['accuracy'] for r in all_results])) * 100 for a in attrs]
+        acc_s = [float(np.std ([r[subset][a]['accuracy'] for r in all_results])) * 100 for a in attrs]
+        fig, ax = plt.subplots(figsize=(6, 4))
+        ax.bar(attrs, acc_m, yerr=acc_s, capsize=6, color='#4c72b0', edgecolor='black')
+        ax.set_ylabel('exact accuracy (%)')
+        ax.set_ylim(0, 100)
+        ax.set_title(f'Accuracy  mean ± std over {n} runs\n{ckpt_label}  [{subset}]')
+        for x, (m, s) in enumerate(zip(acc_m, acc_s)):
+            ax.text(x, min(m + s + 1.5, 99), f'{m:.1f}±{s:.1f}', ha='center', va='bottom', fontsize=8)
+        fig.tight_layout()
+        images[f'agg/{subset}/accuracy_meanstd'] = wandb.Image(fig)
+        plt.close(fig)
+
+        # ---- mean_dist: per-attribute subplots (units/scales differ) ----
+        fig, axes = plt.subplots(1, 4, figsize=(13, 4))
+        for ax, cat_id in zip(axes, (1, 2, 3, 4)):
+            a = attrs[cat_id - 1]
+            m = float(np.mean([r[subset][a]['mean_dist'] for r in all_results]))
+            s = float(np.std ([r[subset][a]['mean_dist'] for r in all_results]))
+            ax.bar([a], [m], yerr=[s], capsize=6, color='#dd8452', edgecolor='black')
+            ax.set_ylabel(units[cat_id])
+            ax.set_title(f'{a}\n{m:.4f} ± {s:.4f}', fontsize=9)
+        fig.suptitle(f'Mean semantic distance  mean ± std over {n} runs — {ckpt_label}  [{subset}]')
+        fig.tight_layout()
+        images[f'agg/{subset}/mean_dist_meanstd'] = wandb.Image(fig)
+        plt.close(fig)
+    return images
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -410,9 +518,25 @@ def main() -> None:
     parser.add_argument('--batch_size',  type=int, default=32)
     parser.add_argument('--num_workers', type=int, default=2)
     parser.add_argument(
-        '--corruptor', type=str, default='DiscreteGaussianCorruption',
+        '--corruptor', type=str, default=None,
         choices=list(_CORRUPTORS.keys()),
-        help='Corruption method to apply during evaluation (default: DiscreteGaussianCorruption)',
+        help='Corruption method override. By default (unset) the corruptor is '
+             'auto-detected from the checkpoint directory name '
+             '(saved_models/<size>/<label>/...), so the test set is corrupted with '
+             'the SAME forward process the model was trained on -- mirroring '
+             'generate.py. Pass this only to force a specific method.',
+    )
+    parser.add_argument(
+        '--corruptor_variant', type=str, default=None,
+        help='Optional corruptor variant override (forwarded as variant=...); '
+             'e.g. D1, D2 for GaussianCorruptionDenseBase. Only used alongside an '
+             'explicit --corruptor; ignored when auto-detecting. Default: None.',
+    )
+    parser.add_argument(
+        '--corruptor_sub_variant', type=str, default=None,
+        help='Optional corruptor sub-variant override (forwarded as match=...); '
+             'e.g. mask, uniform. Only used alongside an explicit --corruptor; '
+             'ignored when auto-detecting. Default: None.',
     )
     parser.add_argument(
         '--runs', type=int, default=1,
@@ -435,6 +559,28 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # Resolve the corruptor: explicit --corruptor override, else auto-detect from
+    # the checkpoint directory name so the eval-time forward process matches the
+    # one the model was trained on (the eval analogue of generate.py's kernel
+    # auto-detection).
+    corruption_label = Path(args.checkpoint).parent.name
+    if args.corruptor is not None:
+        corruptor             = _CORRUPTORS[args.corruptor]
+        corruptor_variant     = args.corruptor_variant
+        corruptor_sub_variant = args.corruptor_sub_variant
+        print(f">> Corruptor (manual override): {corruptor.__name__}  "
+              f"variant={corruptor_variant}  sub_variant={corruptor_sub_variant}")
+    else:
+        detected = _detect_corruptor(corruption_label)
+        if detected is None:
+            raise SystemExit(
+                f">> Could not auto-detect a corruptor from checkpoint dir "
+                f"'{corruption_label}'. Re-run with an explicit --corruptor "
+                f"(one of {list(_CORRUPTORS)}).")
+        corruptor, corruptor_variant, corruptor_sub_variant = detected
+        print(f">> Corruptor (auto from '{corruption_label}'): {corruptor.__name__}  "
+              f"variant={corruptor_variant}  sub_variant={corruptor_sub_variant}")
+
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f">> Device: {device}")
     if device.type == 'cuda':
@@ -456,6 +602,10 @@ def main() -> None:
                 "batch_size":  args.batch_size,
                 "runs":        args.runs,
                 "seed":        args.seed,
+                "corruptor":             corruptor.__name__,
+                "corruptor_variant":     corruptor_variant,
+                "corruptor_sub_variant": corruptor_sub_variant,
+                "corruptor_auto_detected": args.corruptor is None,
             },
         )
         print(f">> wandb: {wandb.run.url}")
@@ -488,7 +638,9 @@ def main() -> None:
             device,
             batch_size=args.batch_size,
             num_workers=args.num_workers,
-            corruptor=_CORRUPTORS[args.corruptor],
+            corruptor=corruptor,
+            corruptor_variant=corruptor_variant,
+            corruptor_sub_variant=corruptor_sub_variant,
         )
         all_results.append(results)
         all_conf_matrices.append(conf_matrices)
@@ -536,7 +688,11 @@ def main() -> None:
                     agg[f"agg/{subset}/{attr_name}/confusion"] = wandb.Image(
                         img, caption=f"{attr_name} {subset} aggregate ({len(all_results)} runs)"
                     )
-            wandb.log(agg)
+            # mean±std bar charts (error bars = ±1 std across runs) so wandb
+            # renders a panel showing both the mean and the spread per attribute.
+            agg.update(meanstd_wandb_images(all_results, ckpt_stem))
+            # Log past the per-run steps (1..runs) so the step stays monotonic.
+            wandb.log(agg, step=args.runs + 1)
 
     if log:
         wandb.finish()
@@ -544,3 +700,4 @@ def main() -> None:
 
 if __name__ == '__main__':
     main()
+
