@@ -3,13 +3,13 @@
 - ~~Set up dataset~~
 - ~~Create dataloader~~
 - ~~Create tokenizer~~
-- Integrate everything (except corruption methods) into training script
-    - Model
-    - Data
-    - Tokenization
+- ~~Integrate everything (except corruption methods) into training script~~
+    - ~~Model~~
+    - ~~Data~~
+    - ~~Tokenization~~
 - Project management
 - ~~Create discrete gaussian corruption method~~
-- Train baseline model (Gaussian corrupt)
+- ~~Train baseline models (Gaussian corrupt)~~
 
 **Aahad**
 - ~~get model working~~
