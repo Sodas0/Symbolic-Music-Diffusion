@@ -10,6 +10,8 @@ generative_eval.per_category_emd (which wraps scipy.stats.wasserstein_distance)
 so this script and the evaluation suite always share one definition of EMD.
 """
 
+from __future__ import annotations
+
 import argparse
 from pathlib import Path
 
