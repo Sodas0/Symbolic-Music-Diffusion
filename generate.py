@@ -13,12 +13,13 @@ Generates sequences by running the trained DIT as a reverse-diffusion
          shrinks over time). Natural match for masking-trained models.
        - 'resample':   full re-prediction. Re-predict every position each step
          and accept all of them; t conditioning drives convergence.
-       - 'ancestral':  ancestral sampling for the gaussian corruptors (D3PM,
-         DiscreteGaussian, dense D1/D2). Start from the uniform prior, predict
-         x0, then RE-NOISE that prediction to the next lower level via the
-         model's OWN forward kernel (keeps every input in-distribution). The
-         kernel + its schedule (D3PM `match`, dense `variant`) are auto-detected
-         from the checkpoint path. Auto-selected for all gaussian checkpoints.
+       - 'ancestral':  start from the uniform prior, predict x0, then RE-NOISE
+         that prediction to the next lower level via the model's OWN forward
+         kernel (keeps every input in-distribution). The kernel + its schedule
+         (D3PM `match`, dense `variant`) are auto-detected from the checkpoint
+         path; works for the gaussian corruptors (D3PM, DiscreteGaussian, dense
+         D1/D2) and for Uniform. This is the DEFAULT for every model except the
+         masking model (which uses 'confidence'), for cross-method comparability.
   4. Decode and save each sequence, mirroring the model directory layout:
      data/model_generated/<size>/<corruption_type>/<checkpoint_stem>/<random_name>.txt
 
@@ -33,6 +34,7 @@ from types import SimpleNamespace
 
 import torch
 
+import corruptors
 import gaussian_corruptors as gc
 import model as model_lib
 import tokenizer
@@ -55,9 +57,6 @@ _CAT_HI = [
 # Per-category mask token ids, same order. (tokenizer.MASK_IDs is built in this
 # order too: pitch, velocity, duration, time_shift.)
 _CAT_MASK = list(tokenizer.MASK_IDs)
-
-# Natural sampler for each starting corruption (overridable via --sampler).
-_DEFAULT_SAMPLER = {'masked': 'confidence', 'random': 'resample'}
 
 
 def sample_tokens(logits: torch.Tensor, temperature: float):
@@ -227,6 +226,18 @@ def _detect_kernel(corruption_label: str, match_arg: str):
             'tag': f"ancestral-D2-{dense_match}",
             'desc': f"DenseD2(match={dense_match})",
         }
+    # Non-gaussian, but still ancestral-capable: UniformCorruption re-noises an
+    # x0 prediction by replacing a per-category fraction t with uniform-random
+    # in-category ids (its t_val is that fraction in [0,1), so t_start=1.0).
+    # (MaskingCorruption is intentionally NOT here -- it uses the 'confidence'
+    # absorbing-reveal sampler instead.)
+    if corruption_label == "UniformCorruption":
+        return {
+            'renoise_fn': lambda idx, attn, tv: corruptors.UniformCorruption(idx, attn, t_val=tv)[0],
+            't_start': 1.0,
+            'tag': "ancestral-uniform",
+            'desc': "Uniform",
+        }
     return None
 
 
@@ -254,9 +265,9 @@ def main() -> None:
                         # resample re-samples the whole input each step, ancestral does proper ancestral
                         # sampling (predict x0, re-noise via the model's own forward kernel).
                         choices=['confidence', 'resample', 'ancestral'],
-                        help="Reverse-process sampler. Default: 'ancestral' for any gaussian "
-                             "checkpoint (D3PM / DiscreteGaussian / dense D1,D2), else auto-pairs "
-                             "to sequence_type (masked->confidence, random->resample).")
+                        help="Reverse-process sampler. Default: 'confidence' for the masking "
+                             "model (MaskingCorruption), 'ancestral' for every other model "
+                             "(D3PM / DiscreteGaussian / dense D1,D2 / Uniform).")
     parser.add_argument('--match', type=str, default='auto',
                         choices=['auto', 'none', 'mask', 'uniform'],
                         help="D3PM schedule override for the 'ancestral' sampler on a D3PM "
@@ -287,20 +298,27 @@ def main() -> None:
     # the schedule (D3PM `match`, dense `variant`) read from the directory name.
     ckpt = Path(args.checkpoint)
     corruption_label = ckpt.parent.name
-    kernel = _detect_kernel(corruption_label, args.match)  # None for non-gaussian kernels
+    kernel = _detect_kernel(corruption_label, args.match)  # None if no own-kernel re-noise
 
-    # resolve the sampler: explicit > ancestral for gaussian checkpoints > sequence_type default
+    # Resolve the sampler. For cross-method comparability everything defaults to
+    # the ancestral sampler (predict x0, re-noise via the model's OWN forward
+    # kernel) -- EXCEPT the masking/absorbing model, which uses 'confidence'
+    # (commit the most-confident revealed tokens each step). Explicit --sampler
+    # overrides either way.
+    is_masking = corruption_label == "MaskingCorruption"
     if args.sampler is not None:
         sampler = args.sampler
-    elif kernel is not None:
-        sampler = 'ancestral'
+    elif is_masking:
+        sampler = 'confidence'
     else:
-        sampler = _DEFAULT_SAMPLER[args.sequence_type]
+        sampler = 'ancestral'
 
     if sampler == 'ancestral' and kernel is None:
         raise SystemExit(
-            f"--sampler ancestral needs a recognized gaussian kernel, but the checkpoint "
-            f"dir '{corruption_label}' isn't one (D3PM / DiscreteGaussian / dense D1,D2).")
+            f"--sampler ancestral re-noises via the model's OWN forward kernel, but the "
+            f"checkpoint dir '{corruption_label}' has no registered kernel "
+            f"(known: D3PM / DiscreteGaussian / dense D1,D2 / Uniform). "
+            f"Pass --sampler {{confidence,resample}} explicitly.")
 
     renoise_fn = kernel['renoise_fn'] if kernel else None
     t_start = kernel['t_start'] if kernel else 1.0
