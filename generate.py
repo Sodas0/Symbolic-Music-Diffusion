@@ -58,6 +58,23 @@ _CAT_HI = [
 # order too: pitch, velocity, duration, time_shift.)
 _CAT_MASK = list(tokenizer.MASK_IDs)
 
+# Manual --corruptor override: maps the flag's input text to the corruption
+# label that _detect_kernel (and the masking check) understand -- normally that
+# label is read from the checkpoint's parent directory name. Passing --corruptor
+# forces which forward kernel re-noises during sampling, regardless of where the
+# checkpoint actually lives. Keys are the accepted --corruptor values.
+_CORRUPTOR_OVERRIDES = {
+    "uniform":      "UniformCorruption",
+    "masking":      "MaskingCorruption",
+    "d3pm":         "D3PMGaussianCorruption",
+    "d3pm_mask":    "D3PMGaussianCorruption_mask",
+    "d3pm_uniform": "D3PMGaussianCorruption_uniform",
+    "d1":           "GaussianCorruptionDenseBase_D1",
+    "d2_mask":      "GaussianCorruptionDenseBase_D2_mask",
+    "d2_uniform":   "GaussianCorruptionDenseBase_D2_uniform",
+    "og":           "OGDiscreteGaussianCorruption",
+}
+
 
 def sample_tokens(logits: torch.Tensor, temperature: float):
     """Pick a token per position from masked logits.
@@ -253,6 +270,12 @@ def main() -> None:
     )
     parser.add_argument('--checkpoint', type=str, required=True,
                         help='Path to a saved .pt state-dict.')
+    parser.add_argument('--corruptor', type=str, default=None,
+                        choices=sorted(_CORRUPTOR_OVERRIDES),
+                        help="Manually force the corruptor kernel used for sampling, "
+                             "overriding auto-detection from the checkpoint directory "
+                             "name. See _CORRUPTOR_OVERRIDES (top of file) for the "
+                             "input -> corruptor mapping. Default: auto-detect.")
     parser.add_argument('--model_size', type=str, default='tiny',
                         choices=list(model_lib.PRESETS.keys()),
                         help='DIT preset size - must match the checkpoint (default: tiny).')
@@ -292,12 +315,19 @@ def main() -> None:
     if args.seed is not None:
         torch.manual_seed(args.seed)
 
-    # Detect the corruptor kernel from the checkpoint directory layout
-    # (saved_models/<size>/<corruption_label>/<name>.pt). This is the "safe
-    # default": the sampler re-noises via the model's OWN forward kernel, with
-    # the schedule (D3PM `match`, dense `variant`) read from the directory name.
+    # Determine the corruption label that drives kernel + sampler selection.
+    # Default: read it from the checkpoint directory layout
+    # (saved_models/<size>/<corruption_label>/<name>.pt), so the sampler
+    # re-noises via the model's OWN forward kernel with the schedule (D3PM
+    # `match`, dense `variant`) taken from the directory name. A --corruptor
+    # value overrides that, forcing the kernel regardless of where the file lives.
     ckpt = Path(args.checkpoint)
-    corruption_label = ckpt.parent.name
+    if args.corruptor is not None:
+        corruption_label = _CORRUPTOR_OVERRIDES[args.corruptor]
+        print(f">> Corruptor override: --corruptor {args.corruptor} -> {corruption_label} "
+              f"(ignoring checkpoint dir '{ckpt.parent.name}')")
+    else:
+        corruption_label = ckpt.parent.name
     kernel = _detect_kernel(corruption_label, args.match)  # None if no own-kernel re-noise
 
     # Resolve the sampler. For cross-method comparability everything defaults to
