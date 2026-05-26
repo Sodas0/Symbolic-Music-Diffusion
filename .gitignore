@@ -9,3 +9,5 @@ logs/
 *.pt
 /.obsidian
 /data/model_generated
+/data/generated_midi
+/data/generated_wavs

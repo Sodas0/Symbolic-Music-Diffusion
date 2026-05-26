@@ -539,7 +539,7 @@ def main() -> None:
              'ignored when auto-detecting. Default: None.',
     )
     parser.add_argument(
-        '--runs', type=int, default=1,
+        '--runs', type=int, default=10,
         help='Number of times to run evaluation (default: 1). '
              'Use >1 to get mean ± std across different random corruptions.',
     )
