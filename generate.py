@@ -300,7 +300,7 @@ def main() -> None:
                         help='Number of denoising steps (default: 50).')
     parser.add_argument('--temperature', type=float, default=1.0,
                         help='Softmax temperature; 0 = greedy argmax (default: 1.0).')
-    parser.add_argument('--num_samples', type=int, default=1,
+    parser.add_argument('--num_samples', type=int, default=30,
                         help='Number of sequences to generate in one batch (default: 1).')
     parser.add_argument('--num_batches', type=int, default=1,
                         help='Number of batches to generate (default: 1). Total '

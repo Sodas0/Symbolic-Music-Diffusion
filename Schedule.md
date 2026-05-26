@@ -15,13 +15,12 @@
 - Models finished training
 - ~~WandB setup~~
 - ~~Completed testing script~~
-- Begin testing
-    - Tests to run:
-        - Compare 3 small models with different corruption methods
+- ~~Begin testing~~
+    - ~~Tests to run:~~
+        - ~~Compare 3 small models with different corruption methods~~
         - Compare 3 larger models with different corruption methods (If time allows)
-        - Check generative capabilities of best models
-            - Compare nearest-neighbor edit-distance of within the data-set samples to edit-distance between data set samples and generated samples.
-                - If anyone has a better idea for checking that it generates plausible music let me know, but this is my best proposal.
+        - Check generative capabilities of models
+            - Comparisons using Earth Mover's Distance
 
 ### May 24 - 30:
 - Experiments/get testing results
