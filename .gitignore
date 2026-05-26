@@ -11,3 +11,4 @@ logs/
 /data/model_generated
 /data/generated_midi
 /data/generated_wavs
+data/aria-midi-v1-deduped-ext.tar.gz
