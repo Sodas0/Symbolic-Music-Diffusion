@@ -27,15 +27,15 @@ _melodic_distance_base = torch.tensor(
     dtype=torch.float32,
 )
 
-_melodic_distance_base = 1.0/ _melodic_distance_base
+_melodic_weights = 1.0/ _melodic_distance_base
 
-_melodic_distance_base = _melodic_distance_base.fill_diagonal_(0)
-_melodic_distance_base = _melodic_distance_base/_melodic_distance_base.sum(
+_melodic_weights = _melodic_weights.fill_diagonal_(0)
+_melodic_weights = _melodic_weights/_melodic_weights.sum(
         dim=-1,
         keepdim=True,
     )
-_melodic_distance_powers = torch.stack([torch.linalg.matrix_power(_melodic_distance_base,i) for i in range(1,13)])
-_melodic_distance_base = None
+_melodic_distance_powers = torch.stack([torch.linalg.matrix_power(_melodic_weights,i) for i in range(1,13)])
+_melodic_weights = None
 _log_base = []
 for i in range(128):
     row = []
@@ -95,7 +95,7 @@ def melodic_distance_weighting(pitch_ids,t):
     
     device = pitch_ids.device
     powers = get_melodic_powers(device)
-    t_quantized = torch.floor(t * 12).to(torch.int64)# now between 0-11
+    t_quantized = torch.clamp(torch.floor(t * 12),min=11).to(torch.int64)# now between 0-11
     K = powers[t_quantized].shape[-1] # prob_distribution width
     res = torch.gather(powers[t_quantized],1,pitch_ids.unsqueeze(-1).expand((-1,-1,K))) # [B x K x K], [B x L x K] -> [B x L x K]
 
@@ -111,7 +111,7 @@ def log_weighting(ids,t):
     device = ids.device
     powers = get_log_powers(device)
 
-    t_quantized = torch.floor(t * 12).to(torch.int64)# now between 0-11
+    t_quantized = torch.clamp(torch.floor(t * 12),min=11).to(torch.int64)# now between 0-11
     K = powers[t_quantized].shape[-1] # prob_distribution width
     res = torch.gather(powers[t_quantized],2,ids.unsqueeze(1).unsqueeze(-1).expand((-1,3,-1,K))) # [B x 3 x K x K], [B x 3 x L x K] -> [B x 3 x L x K]
     res = res.permute(0,2,1,3) # [B x L x 3 x K]

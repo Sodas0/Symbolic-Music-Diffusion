@@ -24,6 +24,7 @@ import tokenizer
 import dataloader
 import corruptors
 import gaussian_corruptors as gc
+import harmony
 
 try:
     import wandb
@@ -43,6 +44,7 @@ _CORRUPTORS = {
     'D3PMGaussianCorruption':       gc.D3PMGaussianCorruption,
     'MaskingCorruption':            corruptors.MaskingCorruption,
     'UniformCorruption':            corruptors.UniformCorruption,
+    "MelodicLogCorruption":         corruptors.MelodicLogCorruption
 }
 
 
@@ -84,6 +86,8 @@ def _detect_corruptor(corruption_label: str):
         return (corruptors.MaskingCorruption, None, None)
     if corruption_label == "UniformCorruption":
         return (corruptors.UniformCorruption, None, None)
+    if corruption_label == "MelodicLogCorruption":
+        return (corruptors.MelodicLogCorruption, None, None)
     return None
 
 
@@ -197,7 +201,7 @@ def evaluate(
         corruptor_variant=corruptor_variant,
         corruptor_sub_variant=corruptor_sub_variant,
     )
-
+    mel_distance_table = harmony._melodic_distance_base.to(device) # TODO
     # category table – maps vocab id → category id
     id_categories = model_lib.build_category_table(tokenizer.VOCAB_SIZE).to(device)
 
@@ -210,6 +214,7 @@ def evaluate(
             'sum_dist':  [0.0] * n_tbins,
             'sum_exact': [0]   * n_tbins,
             'n':         [0]   * n_tbins,
+            "sum_mel_dist": [0] * n_tbins, # TODO
         }
 
     # accumulators keyed by (subset, cat_id)
@@ -250,6 +255,16 @@ def evaluate(
         dist       = (pred_vals - true_vals).abs()  # [B, S]
         exact      = (preds == x0)                  # [B, S]
 
+        # Find just pitch tokens
+        pitch_ids = categories == 1
+        
+        # make/get relative
+        pred_pitch_vals = pred_vals[pitch_ids]
+        true_pitch_vals = x0[pitch_ids]
+        # Get distance
+        distances = mel_distance_table[0][torch.abs(true_pitch_vals - pred_pitch_vals).reshape(-1)]
+        
+
         n_seqs_seen += x0.shape[0]
         print(f"\r>> Progress: {n_seqs_seen}/{n_files} sequences", end="", flush=True)
 
@@ -284,6 +299,7 @@ def evaluate(
                     a['sum_dist'][bi]  += dist[pos].sum().item()
                     a['sum_exact'][bi] += exact[pos].sum().item()
                     a['n'][bi]         += pos.sum().item()
+                    a['sum_mel_dist']  += distances.sum().item()
 
     print(f"\r>> Done. Evaluated {n_seqs_seen}/{n_files} sequences.          ")
 
@@ -296,7 +312,7 @@ def evaluate(
             n_total = sum(a['n'])
             sd      = sum(a['sum_dist'])
             se      = sum(a['sum_exact'])
-
+            smd     = sum(a["sum_mel_dist"])
             by_t = []
             for bi in range(n_tbins):
                 n = a['n'][bi]
@@ -305,6 +321,7 @@ def evaluate(
                     'mean_dist': a['sum_dist'][bi] / n if n > 0 else float('nan'),
                     'accuracy':  a['sum_exact'][bi] / n if n > 0 else float('nan'),
                     'n':         n,
+                    'mean_mel_dist': a['sum_mel_dist'][bi] / n if n > 0 else float('nan'),
                 })
 
             results[subset][attr_name] = {
@@ -312,6 +329,7 @@ def evaluate(
                 'accuracy':  se / n_total if n_total > 0 else float('nan'),
                 'n_tokens':  n_total,
                 'by_t':      by_t,
+                "mean_mel_dist": smd / n_total if n_total > 0 else float('nan')
             }
 
     return results, conf_matrices
@@ -334,7 +352,9 @@ def print_results(results: dict, run_label: str = '') -> None:
             print(f"    Tokens evaluated : {stats['n_tokens']:>10,}")
             print(f"    Mean distance    : {stats['mean_dist']:>10.4f}  {units}")
             print(f"    Exact accuracy   : {stats['accuracy'] * 100:>9.2f}%")
+            print(f"    Mean Melodic Distance: {stats['mean_mel_dist']:>10.4f}")
             print(f"    By corruption level (t):")
+            
             for bt in stats['by_t']:
                 lo, hi = bt['t_range']
                 n      = bt['n']
@@ -345,6 +365,7 @@ def print_results(results: dict, run_label: str = '') -> None:
                     f"mean_dist={bt['mean_dist']:.4f}  "
                     f"acc={bt['accuracy']*100:.1f}%  "
                     f"n={n:,}"
+                    f"acc={bt['mean_mel_dist']:.4f}%  "
                 )
     print(f"\n{'=' * 64}\n")
 
@@ -360,8 +381,10 @@ def print_aggregated(all_results: list) -> None:
         for cat_id, (attr_name, units) in _ATTR.items():
             dists = [r[subset][attr_name]['mean_dist'] for r in all_results]
             accs  = [r[subset][attr_name]['accuracy']  for r in all_results]
+            mel_dists = [r[subset][attr_name]['mean_mel_dist']  for r in all_results]
             print(f"    {attr_name:<12}  "
                   f"mean_dist = {np.mean(dists):.4f} ± {np.std(dists):.4f}  {units}    "
+                  f"mean_mel_dist = {np.mean(mel_dists):.4f} ± {np.std(mel_dists):.4f}   "
                   f"accuracy = {np.mean(accs)*100:.2f} ± {np.std(accs)*100:.2f}%")
     print(f"\n{'=' * 64}\n")
 
@@ -396,12 +419,12 @@ def save_results(results: dict, conf_matrices: dict, output_dir: Path) -> None:
 
     with open(output_dir / 'summary.csv', 'w', newline='') as f:
         writer = csv.writer(f)
-        writer.writerow(['subset', 'attribute', 'mean_dist', 'accuracy', 'n_tokens'])
+        writer.writerow(['subset', 'attribute', 'mean_dist',"mean_mel_dist", 'accuracy', 'n_tokens'])
         for subset in ('all', 'changed'):
             for _, (attr_name, _) in _ATTR.items():
                 s = results[subset][attr_name]
                 writer.writerow([subset, attr_name,
-                                  s['mean_dist'], s['accuracy'], s['n_tokens']])
+                                  s['mean_dist'], s["mean_mel_dist"], s['accuracy'], s['n_tokens']])
 
     for subset in ('all', 'changed'):
         for cat_id, (attr_name, _) in _ATTR.items():
@@ -419,13 +442,16 @@ def save_aggregate(all_results: list, all_conf_matrices: list, output_dir: Path)
         writer = csv.writer(f)
         writer.writerow(['subset', 'attribute',
                           'mean_dist_mean', 'mean_dist_std',
+                          'mean_mel_dist_mean', "mean_mel_dist_std",
                           'accuracy_mean',  'accuracy_std'])
         for subset in ('all', 'changed'):
             for _, (attr_name, _) in _ATTR.items():
                 dists = [r[subset][attr_name]['mean_dist'] for r in all_results]
+                mel_dists = [r[subset][attr_name]['mean_mel_dist']  for r in all_results]
                 accs  = [r[subset][attr_name]['accuracy']  for r in all_results]
                 writer.writerow([subset, attr_name,
                                   np.mean(dists), np.std(dists),
+                                  np.mean(mel_dists),np.std(mel_dists),
                                   np.mean(accs),  np.std(accs)])
 
     # Sum confusion matrices across all runs for a stable aggregate count matrix

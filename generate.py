@@ -73,6 +73,7 @@ _CORRUPTOR_OVERRIDES = {
     "d2_mask":      "GaussianCorruptionDenseBase_D2_mask",
     "d2_uniform":   "GaussianCorruptionDenseBase_D2_uniform",
     "og":           "OGDiscreteGaussianCorruption",
+    "melodic":          "MelodicLogCorruption"
 }
 
 
@@ -254,6 +255,13 @@ def _detect_kernel(corruption_label: str, match_arg: str):
             't_start': 1.0,
             'tag': "ancestral-uniform",
             'desc': "Uniform",
+        }
+    if corruption_label == "MelodicLogCorruption":
+        return {
+            'renoise_fn': lambda idx, attn, tv: corruptors.MelodicLogCorruption(idx, attn, t_val=tv)[0],
+            't_start': 1.0,
+            'tag': "ancestral-melodic_log",
+            'desc': "MelodicLog",
         }
     return None
 

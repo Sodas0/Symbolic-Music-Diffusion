@@ -173,7 +173,7 @@ def HarmonyCorruption(batch,harmonic_content):
     pass
 
 # Copied for API consistency
-def MelodicLogCorruption(batch, attention_masks):
+def MelodicLogCorruption(batch, attention_masks, t_val=None):
     # Replaces tokens with a reciprocal log_2 / a similar pitch-based version random token from the same attribute category
     # (pitch stays pitch, velocity stays velocity, etc.) rather than the full vocab.
     # This is intentional as cross-category replacement would corrupt the sequence structure.
@@ -208,9 +208,14 @@ def MelodicLogCorruption(batch, attention_masks):
 
     # % of each sequence to be replaced with new tokens (broken down futher by token
     # catagory).
-    corruption_amounts = torch.rand(
-        batch_size, category_starts.numel(), device=batch.device,
-    )  # shape: [batch_size, 4] 
+    if t_val is not None:
+        corruption_amounts = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
+        corruption_amounts = corruption_amounts.reshape(1, -1).expand(
+            batch_size, category_starts.numel()).contiguous()
+    else:
+        corruption_amounts = torch.rand(
+            batch_size, category_starts.numel(), device=batch.device,
+        )  # shape: [batch_size, 4]
 
   
     # Relative position inside category
