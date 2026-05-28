@@ -1,56 +1,121 @@
-import matplotlib.pyplot as plt
-import numpy as np
 import torch
 import fractions
+import numpy as np
 
-SEMITONE_DISTANCE_TABLE  = []
 
-for k in range(12):
-    f = fractions.Fraction(2 ** (k / 12)).limit_denominator(12)
+# ------------------------------------------------------------
+# Precompute distance matrices constants ONCE
+# ------------------------------------------------------------
 
-    val = abs(np.log2(f.numerator * f.denominator))
+_melodic_distance_base = []
 
-    # Avoid division by zero for k=0
-    if val == 0:
-        val = 1e-6
+for i in range(128):
+    row = []
+    for k in range(-i,128-i):
+        f = fractions.Fraction(2 ** (abs(k) / 12)).limit_denominator(12)
 
-    SEMITONE_DISTANCE_TABLE .append(val)
+        val = abs(np.log2(f.numerator * f.denominator))
 
-SEMITONE_DISTANCE_TABLE  = torch.tensor(
-    SEMITONE_DISTANCE_TABLE ,
+        # Avoid division by zero for k=0
+        if val == 0:
+            val = 1e-8
+        row.append(val)
+    _melodic_distance_base.append(row)
+
+_melodic_distance_base = torch.tensor(
+    _melodic_distance_base,
     dtype=torch.float32,
 )
 
-def melodic_distance_weighting(offsets):
-    """
-    offsets: tensor [..., K]
+_melodic_distance_base = 1.0/ _melodic_distance_base
 
-    Returns:
-        normalized weights with same shape
-    """
-
-    device = offsets.device
-
-    abs_offsets = offsets.abs()
-
-    # Octave multiplier
-    octave_ids = 1 + (abs_offsets // 12)
-
-    # Pitch class lookup
-    semitone_ids = abs_offsets % 12
-
-    base_distances = SEMITONE_DISTANCE_TABLE.to(device)[semitone_ids]
-
-    distances = octave_ids.float() * base_distances
-
-    unnorm_weights = 1.0 / distances.clamp_min(1e-8)
-
-    weights = unnorm_weights / unnorm_weights.sum(
+_melodic_distance_base = _melodic_distance_base.fill_diagonal_(0)
+_melodic_distance_base = _melodic_distance_base/_melodic_distance_base.sum(
         dim=-1,
         keepdim=True,
     )
+_melodic_distance_powers = torch.stack([torch.linalg.matrix_power(_melodic_distance_base,i) for i in range(1,13)])
+_melodic_distance_base = None
+_log_base = []
+for i in range(128):
+    row = []
+    for k in range(-i,128-i):
+        val = abs(np.log2(abs(k) + 2))
 
-    return weights
+        # Avoid division by zero for k=0
+        if val == 0:
+            val = 1e-8
+        row.append(val)
+    _log_base.append(row)
+
+
+_log_base = torch.tensor(
+    _log_base,
+    dtype=torch.float32,
+)
+
+_log_base = 1.0/ _log_base
+
+_log_base = _log_base.fill_diagonal_(0)
+_log_base = _log_base/_log_base.sum(
+        dim=-1,
+        keepdim=True,
+    )
+_log_powers = torch.stack([torch.linalg.matrix_power(_log_base,i) for i in range(1,13)])
+_log_base = None
+
+
+_melodic_distance_powers_cache = {}
+_log_powers_cache = {}
+
+
+def get_melodic_powers(device):
+    if device not in _melodic_distance_powers_cache:
+        _melodic_distance_powers_cache[device] = _melodic_distance_powers.to(device)
+    return _melodic_distance_powers_cache[device]
+
+
+def get_log_powers(device):
+    if device not in _log_powers_cache:
+        _log_powers_cache[device] = _log_powers.to(device)
+    return _log_powers_cache[device]
+
+
+# ------------------------------------------------------------
+# Vectorized melodic distance
+# ------------------------------------------------------------
+
+def melodic_distance(pitch_ids,t): 
+    """
+    pitch_ids: tensor [..., K]
+    t: [B x 1] in [0,1)
+    Returns:
+        normalized probabilities B x L X K
+    """
+    
+    device = pitch_ids.device
+    powers = get_melodic_powers(device)
+    t_quantized = torch.floor(t * 12).to(torch.int64)# now between 0-11
+    K = powers[t_quantized].shape[-1] # prob_distribution width
+    res = torch.gather(powers[t_quantized],1,pitch_ids.unsqueeze(-1).expand((-1,-1,K))) # [B x K x K], [B x L x K] -> [B x L x K]
+
+    return res
+
+def log_weighting(ids,t):
+    """
+    ids: tensor [..., K]
+    t: [B x 3] in [0,1)
+    Returns:
+        normalized probabilities B x L x 3 x K
+    """
+    device = ids.device
+    powers = get_log_powers(device)
+
+    t_quantized = torch.floor(t * 12).to(torch.int64)# now between 0-11
+    K = powers[t_quantized].shape[-1] # prob_distribution width
+    res = torch.gather(powers[t_quantized],2,ids.unsqueeze(1).unsqueeze(-1).expand((-1,3,-1,K))) # [B x 3 x K x K], [B x 3 x L x K] -> [B x 3 x L x K]
+    res = res.permute(0,2,1,3) # [B x L x 3 x K]
+    return res
 
 
 def _get_chord(notes):
@@ -61,8 +126,6 @@ def _get_scale(notes):
     # TODO implement later
     pass
 
-
-
 def analyze_harmony(X,window=5,t=None,mode="chord"):
     # Determine the harmonic content of pitches in a certain token window size. 
     # Option 1: For window size K, read all pitches in, match to closest scale/chord
@@ -72,41 +135,6 @@ def analyze_harmony(X,window=5,t=None,mode="chord"):
 
 
     pass
-
-
-
-#def _melodic_distance(a,b,fundamental=None,min_value=0,max_value=127):
-def melodic_distance(offsets):
-    # for two pitches, return the approximate melodic distance
-    # I use the 12-TET formula from Cubarsi, R. (2019).
-    # Harmonic distance in intervals and chords. Journal of Mathematics and Music, 13(1), 85–106. https://doi.org/10.1080/17459737.2019.1608600
-    # When fundamental is None, we assume "a" is the fundamental and measure distance wrt to b with the above formula. 
-    # When fundamental is a different pitch, we have to use the graph...and I don't want to do that so it will be left for future work
-    # the min and max values are there fore MIDI-notation adaptibility. Some notations use different pitch values.
-    
-    
-    octave_ids = 1 + np.array([[id//12 for id in abs(offsets[i])] for i in range(len(offsets))])
-    fracs = [[fractions.Fraction(2**(k/12)).limit_denominator(12) for k in abs(offsets[i])] for i in range(len(offsets))]
-    distances = [[(octave_ids[j,i])*abs(np.log2(f.numerator*f.denominator)) for i,f in enumerate(fracs[j])] for j in range(len(fracs))]
-    unnorm_weights = 1/np.array(distances)
-    weights = unnorm_weights/(unnorm_weights.sum(axis=1).reshape(-1,1))
-    
-
-    return torch.tensor(weights)
-
-
-def log_weighting(offsets):
-        vweights = 1.0/torch.log2(offsets.abs().float() + 2)
-        return vweights/vweights.sum(dim=-1)
-
-
-def old_log_weighting(id,MAX,temp=1):
-        lookup_table = torch.concat((torch.arange(-id,0),torch.arange(1,MAX-id+1)))
-        full = torch.concat((-1*torch.arange(-id,0),torch.arange(1,MAX-id+1)))
-        vweights = 1/torch.log2(full/temp)
-        vweights = vweights/vweights.sum(dim=-1)
-        # ...
-        return vweights
 
 
 #TODO: continue development

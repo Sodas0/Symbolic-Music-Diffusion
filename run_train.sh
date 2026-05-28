@@ -1,14 +1,15 @@
 #!/bin/bash
-#SBATCH -A eecs
-#SBATCH -p eecs
+#SBATCH --job-name=music_diff
+#SBATCH -p dgx2
 #SBATCH --gres=gpu:1
-#SBATCH -c 5
-#SBATCH --exclude=cn-gpu3
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=64G
+#SBATCH --time=0-24:00:00
 
 
-cd /nfs/guille/eecs_research/soundbendor/ianT/SymbolicMusicDiffusion/project
+cd ~/Homework/NLP/Symbolic-Music-Diffusion
 
-source /nfs/guille/eecs_research/soundbendor/ianT/miniconda/bin/activate /nfs/guille/eecs_research/soundbendor/ianT/miniconda/envs/sym_music_dif
+source ~/hpc_share/envs/.nlp_class/bin/activate
 
-python train.py
+python train.py --corruptor MelodicLogCorruption
 
