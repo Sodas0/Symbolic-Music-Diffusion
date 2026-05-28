@@ -108,3 +108,14 @@ def folder_midi_to_wav(input_dir, output_dir, sample_rate=44100, sf2_path=None):
         out_name = os.path.splitext(os.path.basename(midi_path))[0] + ".wav"
         out_path = os.path.join(output_dir, out_name)
         midi_to_wav(midi_path, out_path, sample_rate=sample_rate, sf2_path=sf2_path)
+
+
+if __name__ == "__main__":
+    folder_text_to_midi(
+        "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/model_generated/tiny/D3PMGaussianCorruption/DIT_epoch=61_val=3.2756",
+        "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/generated_midi"
+    )
+    folder_midi_to_wav(
+        "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/generated_midi",
+        "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/generated_wavs"
+    )

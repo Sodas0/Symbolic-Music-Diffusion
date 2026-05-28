@@ -39,7 +39,19 @@ python test.py \
     --runs 10 \
     --seed 42
 
---- Option 4: Log results to wandb ---
+--- Option 4: Different corruptor ---
+
+python test.py \
+    --checkpoint saved_models/tiny/UniformCorruption/DIT_epoch=53_val=1.6404.pt \
+    --model_size tiny \
+    --test_dir data/textro/test \
+    --batch_size 256 \
+    --num_workers 4 \
+    --corruptor UniformCorruption \
+    --runs 10 \
+    --wandb
+
+--- Option 5: Log results to wandb ---
 
 python test.py \
     --checkpoint saved_models/micro/DiscreteGaussianCorruption/DIT_epoch=33_val=3.1940.pt \
@@ -51,7 +63,7 @@ python test.py \
     --seed 42 \
     --wandb
 
---- Option 5: Custom output directory ---
+--- Option 6: Custom output directory ---
 
 python test.py \
     --checkpoint saved_models/micro/DiscreteGaussianCorruption/DIT_epoch=33_val=3.1940.pt \
@@ -77,6 +89,13 @@ ARGUMENTS EXPLAINED
 --batch_size    How many sequences to process at once.
 
 --num_workers   Background data loading workers.
+
+--corruptor     Which corruption to apply during evaluation.
+                Must match what the model was trained with, otherwise
+                the eval is comparing apples to oranges.
+                Options: GaussianCorruptionDenseBase (default)
+                         MaskingCorruption
+                         UniformCorruption
 
 --runs          How many times to run the full evaluation.
                 Default: 1 (single result).

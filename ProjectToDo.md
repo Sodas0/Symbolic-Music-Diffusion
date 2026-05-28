@@ -3,25 +3,25 @@
 - ~~Set up dataset~~
 - ~~Create dataloader~~
 - ~~Create tokenizer~~
-- Integrate everything (except corruption methods) into training script
-    - Model
-    - Data
-    - Tokenization
+- ~~Integrate everything (except corruption methods) into training script~~
+    - ~~Model~~
+    - ~~Data~~
+    - ~~Tokenization~~
 - Project management
 - ~~Create discrete gaussian corruption method~~
-- Train baseline model (Gaussian corrupt)
+- ~~Train baseline models (Gaussian corrupt)~~
 
 **Aahad**
 - ~~get model working~~
 - ~~Create testing script:~~
-    - Test model's accuracy on held-out test data set partition
+    - ~~Test model's accuracy on held-out test data set partition~~
         - I recommend computing this as a form of edit distance between sequences as follows:
             - Wrong note attribute (ie. it puts a duration token where it should put a pitch token) -> large penalty
             - Correct attribute, but wrong token -> penalty proportional to error magnitude (ie. if the correct duration is 0.02, but it puts 0.04 then the penalty is small. But if it puts duration 1.5, then the penalty is large)
  - Get a loss function version of test-disance results
- - Save confusion matrix version of test results data
- - Setup WandB
- - Train baseline model (Uniform corrupt)
+ - ~~Save confusion matrix version of test results data~~
+ - ~~Setup WandB~~
+ - ~~Train baseline model (Uniform corrupt)~~
 
 **Peter**
 - Create corruption method

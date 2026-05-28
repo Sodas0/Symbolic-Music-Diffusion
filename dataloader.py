@@ -56,11 +56,27 @@ class SymbolicMusicDataloader(DataLoader):
     Thin DataLoader wrapper that applies `corruptor` to each batch before
     yielding it. All other DataLoader kwargs (batch_size, shuffle, num_workers,
     pin_memory, drop_last, collate_fn, ...) pass through to the parent.
+
+    Optional `corruptor_variant` / `corruptor_sub_variant` are forwarded to the
+    corruptor as `variant=` / `match=` kwargs whenever they are non-None. Used
+    by `GaussianCorruptionDenseBase` to select the dense-Gaussian variant
+    (D1 / D2) and, for D2, the H-curve target (`mask` / `uniform`). Plain
+    corruptors (MaskingCorruption, UniformCorruption) accept neither kwarg, so
+    leaving these as None keeps the existing fixed two-arg call signature.
     """
 
-    def __init__(self, *args, corruptor, **kwargs):
+    def __init__(self, *args, corruptor, corruptor_variant=None,
+                 corruptor_sub_variant=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.corruptor = corruptor
+        # Pre-build the optional kwargs once: only non-None entries are
+        # forwarded, so corruptors that don't accept these params (MaskingCorruption,
+        # UniformCorruption) keep their fixed two-arg call signature.
+        self._corruptor_kwargs = {}
+        if corruptor_variant is not None:
+            self._corruptor_kwargs["variant"] = corruptor_variant
+        if corruptor_sub_variant is not None:
+            self._corruptor_kwargs["match"] = corruptor_sub_variant
         # MaskingCorruption's second return is the per-position corruption mask
         # (meant to be passed straight through to the model as `prediction_mask`).
         # All other corruptors return `abs_delta_sums` there and want
@@ -72,7 +88,8 @@ class SymbolicMusicDataloader(DataLoader):
     def __iter__(self):
         for batch in super().__iter__():
             corrupt_ids, second, t_vals = self.corruptor(
-                batch['input_ids'], batch['attention_mask']
+                batch['input_ids'], batch['attention_mask'],
+                **self._corruptor_kwargs,
             )
             if self._is_masking:
                 prediction_mask, abs_delta_sums = second, None
@@ -91,7 +108,7 @@ class SymbolicMusicDataloader(DataLoader):
 # Smoke test
 # ---------------------------------------------------------------------------
 if __name__ == '__main__':
-    import corruptors
+    import gaussian_corruptors
 
     # point at your actual data root
     dataset = SymbolicMusicDataset("./data/textro/test")
@@ -102,9 +119,9 @@ if __name__ == '__main__':
         num_workers=0,
         drop_last=False, # Use for train not otherwise
         pin_memory=torch.cuda.is_available(),
-        corruptor=corruptors.DiscreteGaussianCorruption,
+        corruptor=gaussian_corruptors.OGDiscreteGaussianCorruption,
     )
     batch = next(iter(loader))
     print(batch['input_ids'].shape,    batch['attention_mask'].shape)
-    print(batch['corrupt_ids'].shape,  batch['t_val'].shape)
+    print(batch['corrupt_ids'].shape,  batch['t_vals'].shape)
     print(batch['t_vals'])
