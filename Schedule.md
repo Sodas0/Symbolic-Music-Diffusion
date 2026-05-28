@@ -20,7 +20,7 @@
         - ~~Compare 3 small models with different corruption methods~~
         - Compare 3 larger models with different corruption methods (If time allows)
         - Check generative capabilities of models
-            - Comparisons using Earth Mover's Distance
+            - Comparisons using Earth Mover's Distance + diversity measures
 
 ### May 24 - 30:
 - Experiments/get testing results
@@ -36,3 +36,4 @@
 - Turn in final project/report
 
 
+ 
