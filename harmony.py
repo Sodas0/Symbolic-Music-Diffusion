@@ -85,7 +85,7 @@ def get_log_powers(device):
 # Vectorized melodic distance
 # ------------------------------------------------------------
 
-def melodic_distance(pitch_ids,t): 
+def melodic_distance_weighting(pitch_ids,t): 
     """
     pitch_ids: tensor [..., K]
     t: [B x 1] in [0,1)
