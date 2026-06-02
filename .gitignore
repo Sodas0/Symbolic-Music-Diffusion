@@ -12,4 +12,5 @@ logs/
 /data/generated_midi
 /data/generated_wavs
 data/aria-midi-v1-deduped-ext.tar.gz
+eval_results/
 s_train.sh
