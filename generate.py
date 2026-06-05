@@ -13,13 +13,20 @@ Generates sequences by running the trained DIT as a reverse-diffusion
          shrinks over time). Natural match for masking-trained models.
        - 'resample':   full re-prediction. Re-predict every position each step
          and accept all of them; t conditioning drives convergence.
-       - 'ancestral':  start from the uniform prior, predict x0, then RE-NOISE
-         that prediction to the next lower level via the model's OWN forward
-         kernel (keeps every input in-distribution). The kernel + its schedule
-         (D3PM `match`, dense `variant`) are auto-detected from the checkpoint
-         path; works for the gaussian corruptors (D3PM, DiscreteGaussian, dense
-         D1/D2) and for Uniform. This is the DEFAULT for every model except the
-         masking model (which uses 'confidence'), for cross-method comparability.
+       - 'ancestral':  start from the kernel's OWN prior (the uniform prior for
+         the dense/uniform kernels; the all-MASK prior for the masking kernel),
+         predict x0, then RE-NOISE that prediction to the next lower level via
+         the model's OWN forward kernel (keeps every input in-distribution). The
+         kernel + its schedule (D3PM `match`, dense `variant`) are auto-detected
+         from the checkpoint path; works for the gaussian corruptors (D3PM,
+         DiscreteGaussian, dense D1/D2), Uniform, and Masking. For the masking
+         kernel the per-step prediction is restricted to currently-MASK positions
+         (copy-through the rest), matching how the model was trained; the re-noise
+         re-masks a fresh random fraction (a ReMDM-style remasking process), which
+         is the source of sample diversity from the deterministic all-MASK seed.
+         This is the DEFAULT for every model, so all models share one sampling
+         protocol for cross-method comparability. The masking model can also use
+         'confidence' (MaskGIT-style reveal) via --sampler as a robustness ablation.
   4. Decode and save each sequence, mirroring the model directory layout:
      data/model_generated/<size>/<corruption_type>/<checkpoint_stem>/<random_name>.txt
 
@@ -106,13 +113,16 @@ def sample_tokens(logits: torch.Tensor, temperature: float):
 
 @torch.no_grad()
 def generate(model, device, *, sequence_type, sampler, steps, temperature,
-             num_samples, seq_len, renoise_fn=None, t_start=1.0):
+             num_samples, seq_len, renoise_fn=None, t_start=1.0,
+             ancestral_pred_masked=False):
     """Run the reverse-diffusion sampler; return a [num_samples, seq_len] LongTensor.
 
     For the 'ancestral' sampler, `renoise_fn(idx, attn, t_vec)` re-noises an x0
     prediction to the per-category levels `t_vec` via the model's OWN forward
     kernel, and `t_start` is the top of the conditioning schedule (the max t the
-    model was trained on for that kernel)."""
+    model was trained on for that kernel). `ancestral_pred_masked` (masking
+    kernel) restricts each per-step prediction to currently-MASK positions and
+    copies the rest through, matching the masking model's training convention."""
     B = num_samples
     mask_id_tensor = torch.tensor(_CAT_MASK, device=device)
     attn = torch.ones((B, seq_len), device=device)  # no PAD: every position is real
@@ -154,7 +164,11 @@ def generate(model, device, *, sequence_type, sampler, steps, temperature,
         # final step emits the clean x0 prediction.
         for step in range(steps):
             t_hi = t_start * (1.0 - step / steps)
-            idx, _ = predict(seq, t_hi, None)               # x0 prediction
+            # masking kernel: predict only currently-MASK positions and copy the
+            # rest through (matches training); dense/uniform kernels predict all.
+            pred_mask = (torch.isin(seq, mask_id_tensor).long()
+                         if ancestral_pred_masked else None)
+            idx, _ = predict(seq, t_hi, pred_mask)          # x0 prediction
             if step == steps - 1:
                 seq = idx                                   # clean output
             else:
@@ -246,14 +260,31 @@ def _detect_kernel(corruption_label: str, match_arg: str):
     # Non-gaussian, but still ancestral-capable: UniformCorruption re-noises an
     # x0 prediction by replacing a per-category fraction t with uniform-random
     # in-category ids (its t_val is that fraction in [0,1), so t_start=1.0).
-    # (MaskingCorruption is intentionally NOT here -- it uses the 'confidence'
-    # absorbing-reveal sampler instead.)
     if corruption_label == "UniformCorruption":
         return {
             'renoise_fn': lambda idx, attn, tv: corruptors.UniformCorruption(idx, attn, t_val=tv)[0],
             't_start': 1.0,
             'tag': "ancestral-uniform",
             'desc': "Uniform",
+        }
+    # Masking / absorbing kernel: ancestral sampling starts from the all-MASK
+    # prior ('init') and re-noises an x0 prediction by re-masking a fresh
+    # per-category fraction t of positions (its t_val is that fraction in [0,1),
+    # so t_start=1.0). 'pred_masked' restricts each per-step prediction to
+    # currently-MASK positions (copy-through the rest), matching how the masking
+    # model was trained. Re-masking may re-mask already-revealed positions -- a
+    # ReMDM-style remasking process (Wang et al., arXiv:2503.00307) -- which,
+    # together with temperature-sampled x0, is what makes samples diverse from
+    # the single deterministic all-MASK seed. This keeps the masking model on the
+    # SAME ancestral protocol as every other kernel for cross-method comparability.
+    if corruption_label == "MaskingCorruption":
+        return {
+            'renoise_fn': lambda idx, attn, tv: corruptors.MaskingCorruption(idx, attn, t_val=tv)[0],
+            't_start': 1.0,
+            'tag': "ancestral-masking",
+            'desc': "Masking",
+            'init': 'masked',
+            'pred_masked': True,
         }
     return None
 
@@ -288,9 +319,11 @@ def main() -> None:
                         # resample re-samples the whole input each step, ancestral does proper ancestral
                         # sampling (predict x0, re-noise via the model's own forward kernel).
                         choices=['confidence', 'resample', 'ancestral'],
-                        help="Reverse-process sampler. Default: 'confidence' for the masking "
-                             "model (MaskingCorruption), 'ancestral' for every other model "
-                             "(D3PM / DiscreteGaussian / dense D1,D2 / Uniform).")
+                        help="Reverse-process sampler. Default: 'ancestral' for EVERY model "
+                             "(predict x0, re-noise via the model's own forward kernel) so the "
+                             "protocol is identical across kernels. The masking model can be run "
+                             "with 'confidence' (MaskGIT-style reveal) via --sampler as a "
+                             "robustness ablation.")
     parser.add_argument('--match', type=str, default='auto',
                         choices=['auto', 'none', 'mask', 'uniform'],
                         help="D3PM schedule override for the 'ancestral' sampler on a D3PM "
@@ -330,16 +363,17 @@ def main() -> None:
         corruption_label = ckpt.parent.name
     kernel = _detect_kernel(corruption_label, args.match)  # None if no own-kernel re-noise
 
-    # Resolve the sampler. For cross-method comparability everything defaults to
+    # Resolve the sampler. For cross-method comparability EVERY model defaults to
     # the ancestral sampler (predict x0, re-noise via the model's OWN forward
-    # kernel) -- EXCEPT the masking/absorbing model, which uses 'confidence'
-    # (commit the most-confident revealed tokens each step). Explicit --sampler
-    # overrides either way.
-    is_masking = corruption_label == "MaskingCorruption"
+    # kernel) -- including the masking/absorbing model, which re-noises by
+    # re-masking a fresh fraction each step (ReMDM-style) and predicts only the
+    # currently-MASK positions. This keeps the sampling algorithm identical across
+    # kernels (the corruption kernel is the only variable) and is stochastic, so
+    # it fixes the near-deterministic collapse of greedy confidence decoding from
+    # the single all-MASK seed. The masking model can still be run with
+    # 'confidence' (MaskGIT-style reveal) via --sampler as a robustness ablation.
     if args.sampler is not None:
         sampler = args.sampler
-    elif is_masking:
-        sampler = 'confidence'
     else:
         sampler = 'ancestral'
 
@@ -347,18 +381,24 @@ def main() -> None:
         raise SystemExit(
             f"--sampler ancestral re-noises via the model's OWN forward kernel, but the "
             f"checkpoint dir '{corruption_label}' has no registered kernel "
-            f"(known: D3PM / DiscreteGaussian / dense D1,D2 / Uniform). "
+            f"(known: D3PM / DiscreteGaussian / dense D1,D2 / Uniform / Masking). "
             f"Pass --sampler {{confidence,resample}} explicitly.")
 
     renoise_fn = kernel['renoise_fn'] if kernel else None
     t_start = kernel['t_start'] if kernel else 1.0
 
-    # the ancestral sampler always starts from the uniform prior
+    # The ancestral sampler starts from the kernel's OWN prior: the uniform prior
+    # for dense/uniform kernels, the all-MASK prior for the masking kernel.
     sequence_type = args.sequence_type
-    if sampler == 'ancestral' and sequence_type != 'random':
-        print(">> Note: ancestral sampler uses the uniform prior; forcing sequence_type='random'.")
-        sequence_type = 'random'
-    if sampler != 'ancestral' and kernel is not None:
+    if sampler == 'ancestral':
+        init_mode = kernel.get('init', 'random') if kernel else 'random'
+        if sequence_type != init_mode:
+            print(f">> Note: ancestral sampler for this kernel uses the '{init_mode}' prior; "
+                  f"forcing sequence_type='{init_mode}'.")
+            sequence_type = init_mode
+    # Masking + 'confidence' is a legitimate (MaskGIT-style) ablation, so don't
+    # warn about it; only warn for the dense/gaussian kernels run off-protocol.
+    if sampler != 'ancestral' and kernel is not None and corruption_label != "MaskingCorruption":
         print(f">> Note: using '{sampler}' sampler on a gaussian checkpoint (not the matched "
               f"'ancestral' sampler that re-noises via its own kernel); results may be unreliable.")
 
@@ -393,6 +433,7 @@ def main() -> None:
             sequence_type=sequence_type, sampler=sampler, steps=args.steps,
             temperature=args.temperature, num_samples=args.num_samples, seq_len=seq_len,
             renoise_fn=renoise_fn, t_start=t_start,
+            ancestral_pred_masked=(kernel.get('pred_masked', False) if kernel else False),
         )
 
         # ------------------------------------------------------------------

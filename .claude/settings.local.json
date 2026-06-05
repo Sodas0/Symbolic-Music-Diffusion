@@ -9,7 +9,19 @@
       "WebFetch(domain:raw.githubusercontent.com)",
       "Read(//tmp/**)",
       "Bash(gh api *)",
-      "WebFetch(domain:api.github.com)"
+      "WebFetch(domain:api.github.com)",
+      "Skill(deep-research)",
+      "Workflow(deep-research)",
+      "WebFetch(domain:ar5iv.labs.arxiv.org)",
+      "WebFetch(domain:proceedings.neurips.cc)",
+      "WebFetch(domain:ar5iv.org)",
+      "Bash(pdftotext /home/ian/.claude/projects/-run-media-ian-Work-Work-School-Research-SoundBendor-Symbolic-Music-Diffusion/b61c68bc-bc2f-4e70-9ec0-a3dbb4b6c042/tool-results/webfetch-1780687740419-8gx84b.pdf -)",
+      "Bash(pdftotext \"/home/ian/.claude/projects/-run-media-ian-Work-Work-School-Research-SoundBendor-Symbolic-Music-Diffusion/b61c68bc-bc2f-4e70-9ec0-a3dbb4b6c042/tool-results/webfetch-1780687781654-e7jgrl.pdf\" plasser.txt)",
+      "Bash(command -v pdftotext)",
+      "Bash(pdftotext /home/ian/.claude/projects/-run-media-ian-Work-Work-School-Research-SoundBendor-Symbolic-Music-Diffusion/b61c68bc-bc2f-4e70-9ec0-a3dbb4b6c042/tool-results/webfetch-1780687737430-nbfgb9.pdf -)",
+      "WebFetch(domain:www.tandfonline.com)",
+      "WebFetch(domain:scholar.google.com)",
+      "Bash(pdftotext webfetch-1780687740419-8gx84b.pdf -)"
     ]
   }
 }
