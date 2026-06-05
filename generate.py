@@ -204,9 +204,9 @@ def _detect_kernel(corruption_label: str, match_arg: str):
 
     renoise_fn(idx, attn, t_vec) re-noises an x0 prediction to per-category levels
     t_vec via that model's OWN forward corruptor. t_start is the top of the
-    conditioning schedule = the max t the kernel was trained on:
-      - dense D1/D2 and D3PM condition on t in [0,1)            -> t_start=1.0
-      - DiscreteGaussian (OG) conditions on normalized sigma in [0,0.5) -> t_start=0.5
+    conditioning schedule = the max t the kernel was trained on. Every kernel
+    (dense D1/D2, D3PM, OG DiscreteGaussian, uniform) conditions on t in [0,1),
+    so t_start=1.0 for all of them.
     """
     if corruption_label.startswith("D3PMGaussianCorruption"):
         detected = (corruption_label[len("D3PMGaussianCorruption_"):]
@@ -223,7 +223,7 @@ def _detect_kernel(corruption_label: str, match_arg: str):
     if corruption_label in ("OGDiscreteGaussianCorruption", "DiscreteGaussianCorruption"):
         return {
             'renoise_fn': lambda idx, attn, tv: gc.OGDiscreteGaussianCorruption(idx, attn, t_val=tv)[0],
-            't_start': 0.5,
+            't_start': 1.0,
             'tag': "ancestral-OGdiscrete",
             'desc': "OGDiscreteGaussian",
         }

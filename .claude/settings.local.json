@@ -5,7 +5,11 @@
       "WebFetch(domain:arxiv.org)",
       "WebSearch",
       "WebFetch(domain:openreview.net)",
-      "WebFetch(domain:www.arxiv.org)"
+      "WebFetch(domain:www.arxiv.org)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "Read(//tmp/**)",
+      "Bash(gh api *)",
+      "WebFetch(domain:api.github.com)"
     ]
   }
 }

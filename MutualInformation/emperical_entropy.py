@@ -281,10 +281,10 @@ DEFAULT_CORRUPTORS = [
     ("masking",          corruptors.MaskingCorruption,        {}),
     ("uniform",          corruptors.UniformCorruption,        {}),
     ("OG-gaussian",      gc.OGDiscreteGaussianCorruption,     {}),
-    ("dense-D1",         gc.GaussianCorruptionDenseBase,      {"variant": "D1"}),
-    ("dense-D2-mask",    gc.GaussianCorruptionDenseBase,      {"variant": "D2", "match": "mask"}),
-    ("dense-D2-uniform", gc.GaussianCorruptionDenseBase,      {"variant": "D2", "match": "uniform"}),
-    ("D3PM-linear",      gc.D3PMGaussianCorruption,           {}),
+    # ("dense-D1",         gc.GaussianCorruptionDenseBase,      {"variant": "D1"}),
+    # ("dense-D2-mask",    gc.GaussianCorruptionDenseBase,      {"variant": "D2", "match": "mask"}),
+    # ("dense-D2-uniform", gc.GaussianCorruptionDenseBase,      {"variant": "D2", "match": "uniform"}),
+    ("D3PM-default",      gc.D3PMGaussianCorruption,           {}),
     ("D3PM-mask",        gc.D3PMGaussianCorruption,           {"match": "mask"}),
     ("D3PM-uniform",     gc.D3PMGaussianCorruption,           {"match": "uniform"}),
 ]
@@ -361,7 +361,7 @@ def plot_mutual_information_curves(
 # ===========================================================================
 if __name__ == "__main__":
     os.chdir(_REPO_ROOT)                       # so the relative data path resolves
-    torch.manual_seed(0)
+    torch.manual_seed(1)
 
     # ---- Sanity check on a pooled sample -------------------------------------
     # At t=0 corruption is (near-)identity, so H(X_t|Y) ~ 0 and MI ~ H(Y); MI
