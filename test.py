@@ -182,6 +182,12 @@ def evaluate(
     Metrics are computed separately for:
         'all'      -  every real (non-PAD) token
         'changed'  -  only positions the corruptor actually modified
+
+    Note on masking corruption: the batch's prediction_mask is forwarded to the
+    model, so unmasked positions are copied through (matching both training and
+    the ancestral sampler). Their accuracy is therefore 100% by construction,
+    and 'all' = mask_rate * changed_acc + (1 - mask_rate) * 1.0 -- the
+    'changed' subset is the informative one for masking.
     """
     model.eval()
 
@@ -236,11 +242,23 @@ def evaluate(
         attn_mask   = batch['attention_mask'].to(device).bool()  # [B, S]
         t_vals      = batch['t_vals'].to(device)       # [B, 4]
 
+        # prediction_mask: the dataloader sets this to the corruption mask for
+        # MaskingCorruption and None for every other corruptor. Passing it
+        # through makes the model copy visible tokens at unmasked positions
+        # (exactly what the ancestral sampler does at inference -- unmasked
+        # tokens are carried over, never re-predicted). Without it, the 'all'
+        # subset would score the model's raw logits at positions it was never
+        # trained to predict (training has zero loss/gradient there thanks to
+        # the same copy-through), which badly understates all-token accuracy.
+        pred_mask = batch['prediction_mask']
+        if pred_mask is not None:
+            pred_mask = pred_mask.to(device)
+
         logits = model(
             indices=corrupt_ids,
             sigma=t_vals,
             attention_mask=batch['attention_mask'].to(device),
-            prediction_mask=None,
+            prediction_mask=pred_mask,
         )
         preds = logits.argmax(dim=-1)  # [B, S]
 
