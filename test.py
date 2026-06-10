@@ -405,6 +405,7 @@ def save_results(results: dict, conf_matrices: dict, output_dir: Path) -> None:
     Writes:
         results.json               — full nested metrics dict
         summary.csv                — flat table (one row per subset × attribute)
+        by_t_summary.csv           — same metrics broken down by t-band
         confusion_<attr>_<subset>.npy  — raw confusion matrix per attribute/subset
     """
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -420,6 +421,16 @@ def save_results(results: dict, conf_matrices: dict, output_dir: Path) -> None:
                 s = results[subset][attr_name]
                 writer.writerow([subset, attr_name,
                                   s['mean_dist'], s['accuracy'], s['n_tokens']])
+
+    with open(output_dir / 'by_t_summary.csv', 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['subset', 'attribute', 't_lo', 't_hi', 'mean_dist', 'accuracy', 'n'])
+        for subset in ('all', 'changed'):
+            for _, (attr_name, _) in _ATTR.items():
+                for bt in results[subset][attr_name]['by_t']:
+                    lo, hi = bt['t_range']
+                    writer.writerow([subset, attr_name, lo, hi,
+                                     bt['mean_dist'], bt['accuracy'], bt['n']])
 
     for subset in ('all', 'changed'):
         for cat_id, (attr_name, _) in _ATTR.items():
@@ -445,6 +456,24 @@ def save_aggregate(all_results: list, all_conf_matrices: list, output_dir: Path)
                 writer.writerow([subset, attr_name,
                                   np.mean(dists), np.std(dists),
                                   np.mean(accs),  np.std(accs)])
+
+    with open(output_dir / 'aggregate_by_t_summary.csv', 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['subset', 'attribute', 't_lo', 't_hi',
+                          'mean_dist_mean', 'mean_dist_std',
+                          'accuracy_mean',  'accuracy_std', 'n_total'])
+        for subset in ('all', 'changed'):
+            for _, (attr_name, _) in _ATTR.items():
+                n_bands = len(all_results[0][subset][attr_name]['by_t'])
+                for bi in range(n_bands):
+                    band0  = all_results[0][subset][attr_name]['by_t'][bi]
+                    lo, hi = band0['t_range']
+                    dists  = [r[subset][attr_name]['by_t'][bi]['mean_dist'] for r in all_results]
+                    accs   = [r[subset][attr_name]['by_t'][bi]['accuracy']  for r in all_results]
+                    n_tot  = sum(r[subset][attr_name]['by_t'][bi]['n'] for r in all_results)
+                    writer.writerow([subset, attr_name, lo, hi,
+                                     np.mean(dists), np.std(dists),
+                                     np.mean(accs),  np.std(accs), n_tot])
 
     # Sum confusion matrices across all runs for a stable aggregate count matrix
     for subset in ('all', 'changed'):
