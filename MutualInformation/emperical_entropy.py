@@ -284,9 +284,9 @@ DEFAULT_CORRUPTORS = [
     # ("dense-D1",         gc.GaussianCorruptionDenseBase,      {"variant": "D1"}),
     # ("dense-D2-mask",    gc.GaussianCorruptionDenseBase,      {"variant": "D2", "match": "mask"}),
     # ("dense-D2-uniform", gc.GaussianCorruptionDenseBase,      {"variant": "D2", "match": "uniform"}),
-    ("D3PM-default",      gc.D3PMGaussianCorruption,           {}),
-    ("D3PM-mask",        gc.D3PMGaussianCorruption,           {"match": "mask"}),
-    ("D3PM-uniform",     gc.D3PMGaussianCorruption,           {"match": "uniform"}),
+    ("Gaussian-default",      gc.D3PMGaussianCorruption,           {}),
+    ("Gaussian-mask",        gc.D3PMGaussianCorruption,           {"match": "mask"}),
+    ("Gaussian-uniform",     gc.D3PMGaussianCorruption,           {"match": "uniform"}),
 ]
 
 
