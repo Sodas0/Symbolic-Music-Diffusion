@@ -268,14 +268,13 @@ def _detect_kernel(corruption_label: str, match_arg: str):
             'tag': "ancestral-uniform",
             'desc': "Uniform",
         }
-<<<<<<< HEAD
     if corruption_label == "MelodicLogCorruption":
         return {
             'renoise_fn': lambda idx, attn, tv: corruptors.MelodicLogCorruption(idx, attn, t_val=tv)[0],
             't_start': 1.0,
             'tag': "ancestral-melodic_log",
             'desc': "MelodicLog",
-=======
+        }
     # Masking / absorbing kernel: ancestral sampling starts from the all-MASK
     # prior ('init') and re-noises an x0 prediction by re-masking a fresh
     # per-category fraction t of positions (its t_val is that fraction in [0,1),
@@ -294,7 +293,6 @@ def _detect_kernel(corruption_label: str, match_arg: str):
             'desc': "Masking",
             'init': 'masked',
             'pred_masked': True,
->>>>>>> origin
         }
     return None
 
