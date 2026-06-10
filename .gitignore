@@ -14,3 +14,5 @@ logs/
 data/aria-midi-v1-deduped-ext.tar.gz
 eval_results/
 s_train.sh
+err.txt
+out.txt

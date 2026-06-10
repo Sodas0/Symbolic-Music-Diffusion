@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=music_diff
-#SBATCH -p dgx2
+#SBATCH -p dgxh
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G

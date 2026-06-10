@@ -1,3 +1,5 @@
+
+
 import torch
 import fractions
 import numpy as np
@@ -218,4 +220,5 @@ def exponential_weighting(id,MAX,temp=1):
     vweights = 1/torch.exp(full/temp)
     vweights = vweights/vweights.sum(dim=-1)
     return vweights
+
 

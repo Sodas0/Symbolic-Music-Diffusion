@@ -2,11 +2,11 @@
 #SBATCH --job-name=music_test
 #SBATCH --output=logs/music_test_%j.out
 #SBATCH --error=logs/music_test_%j.err
-#SBATCH --partition=dgx2
+#SBATCH --partition=gpu
 #SBATCH --account=eecs
 #SBATCH --gres=gpu:1
-#SBATCH --cpus-per-task=6
-#SBATCH --mem=64G
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=32G
 #SBATCH --time=0-02:00:00
 
 # Run the single-step denoising eval (test.py) on ONE checkpoint.
@@ -26,7 +26,7 @@
 # EDIT THESE:
 # ----------------------------------------------------------------------------
 # Checkpoint to evaluate (paste the path here):
-CKPT="saved_models/tiny/D3PMGaussianCorruption/DIT_epoch=61_val=3.2756.pt"
+CKPT="saved_models/tiny/MelodicLogCorruption/DIT_epoch=63_val=3.5111.pt"
 
 # Optional extra flags passed straight to test.py (leave empty for defaults):
 EXTRA_ARGS=()
@@ -36,12 +36,13 @@ EXTRA_ARGS=()
 
 # cd into the project + activate the conda env, but only on the cluster (these
 # paths don't exist locally). Run locally with the env already active.
-PROJECT_DIR="/nfs/guille/eecs_research/soundbendor/ianT/SymbolicMusicDiffusion/project"
-CONDA_ACTIVATE="/nfs/guille/eecs_research/soundbendor/ianT/miniconda/bin/activate"
-CONDA_ENV="/nfs/guille/eecs_research/soundbendor/ianT/miniconda/envs/sym_music_dif"
-[ -d "$PROJECT_DIR" ] && cd "$PROJECT_DIR"
-[ -f "$CONDA_ACTIVATE" ] && source "$CONDA_ACTIVATE" "$CONDA_ENV"
-
+PROJECT_DIR="/nfs/stak/users/mccabepe/Homework/NLP/SymbolicMusicDiffusion/"
+#CONDA_ACTIVATE="/nfs/guille/eecs_research/soundbendor/ianT/miniconda/bin/activate"
+#CONDA_ENV="/nfs/guille/eecs_research/soundbendor/ianT/miniconda/envs/sym_music_dif"
+#[ -d "$PROJECT_DIR" ] && cd "$PROJECT_DIR"
+#[ -f "$CONDA_ACTIVATE" ] && source "$CONDA_ACTIVATE" "$CONDA_ENV"
+cd PROJECT_DIR
+source ~/hpc_share/envs/.nlp_class/bin/activate
 mkdir -p logs
 
 # --- Validate the checkpoint set above ---
