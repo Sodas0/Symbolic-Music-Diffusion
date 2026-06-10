@@ -81,9 +81,84 @@ def get_log_powers(device):
     return _log_powers_cache[device]
 
 
+
+# ------------------------------------------------------------
+# Precompute distance matrices constants ONCE
+# ------------------------------------------------------------
+
+
+R = np.zeros((128,128))
+for i in range(128):
+    for j in range(128):
+        if i != j:
+
+            R[i,j] = _melodic_distance_base[i][j]
+        else:
+            continue
+
+np.fill_diagonal(R,-R.sum(axis=1))
+
+_melodic_rate_matrix = torch.tensor(
+    R,
+    dtype=torch.float32,
+)
+
+
+_log_rate = np.zeros((128,128))
+for i in range(128):
+    row = []
+    for k in range(-i,128-i):
+        val = abs(np.log2(abs(k) + 2))
+
+        # Avoid division by zero for k=0
+        if val == 0:
+            val = 1e-8
+        _log_rate[i][k] = val
+
+
+np.fill_diagonal(_log_rate,-_log_rate.sum(axis=1))
+_log_rate = torch.tensor(
+    _log_rate,
+    dtype=torch.float32,
+)
+
+
+
+def new_melodic_distance_weighting(pitch_ids,t):
+    """
+    offsets: tensor [..., K]
+    t: [B x 1] in [0,1)
+    Returns:
+        normalized weights with same shape
+    """
+
+    
+    K = _melodic_rate_matrix.shape[-1] # prob_distribution width
+    
+    B,T = pitch_ids.shape
+    Rt = 0.256/50 *t.reshape(-1,1,1)* _melodic_rate_matrix.expand(B,-1,-1).to(pitch_ids.device)
+    batch_res = torch.linalg.matrix_exp(Rt)
+    only_rel = torch.gather(batch_res,1,pitch_ids.unsqueeze(-1).expand(-1,-1,K))
+    return only_rel
+
+
+
+def new_log_weighting(ids,t):  
+    
+    K = _log_rate.shape[-1] # prob_distribution width
+    
+
+    B,T = ids.shape
+    Rt = 0.256/50 *t.reshape(B,-1,1,1)* _log_rate.unsqueeze(0).expand(B,3,-1,-1).to(ids.device)
+    batch_res = torch.linalg.matrix_exp(Rt)
+    res = torch.gather(batch_res,2,ids.unsqueeze(-1).unsqueeze(1).expand((-1,3,-1,K))) # [B x 3 x K x K], [B x 3 x L x K] -> [B x 3 x L x K]
+    res = res.permute(0,2,1,3) # [B x L x 3 x K]
+    return res
+
 # ------------------------------------------------------------
 # Vectorized melodic distance
-# ------------------------------------------------------------
+# -----------------------------------------------------------
+
 
 def melodic_distance_weighting(pitch_ids,t): 
     """
@@ -95,7 +170,7 @@ def melodic_distance_weighting(pitch_ids,t):
     
     device = pitch_ids.device
     powers = get_melodic_powers(device)
-    t_quantized = torch.clamp(torch.floor(t * 12),min=11).to(torch.int64)# now between 0-11
+    t_quantized = torch.clamp(torch.floor(t * 12),max=11).to(torch.int64)# now between 0-11
     K = powers[t_quantized].shape[-1] # prob_distribution width
     res = torch.gather(powers[t_quantized],1,pitch_ids.unsqueeze(-1).expand((-1,-1,K))) # [B x K x K], [B x L x K] -> [B x L x K]
 
@@ -111,7 +186,7 @@ def log_weighting(ids,t):
     device = ids.device
     powers = get_log_powers(device)
 
-    t_quantized = torch.clamp(torch.floor(t * 12),min=11).to(torch.int64)# now between 0-11
+    t_quantized = torch.clamp(torch.floor(t * 12),max=11).to(torch.int64)# now between 0-11
     K = powers[t_quantized].shape[-1] # prob_distribution width
     res = torch.gather(powers[t_quantized],2,ids.unsqueeze(1).unsqueeze(-1).expand((-1,3,-1,K))) # [B x 3 x K x K], [B x 3 x L x K] -> [B x 3 x L x K]
     res = res.permute(0,2,1,3) # [B x L x 3 x K]

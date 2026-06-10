@@ -7,7 +7,7 @@ import gaussian_corruptors
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
-from harmony import log_weighting,melodic_distance_weighting
+from harmony import log_weighting,melodic_distance_weighting,new_melodic_distance_weighting,new_log_weighting
 
 
 def OldMaskingCorruption(batch, attention_masks, mask_ids, corruption_amounts):
@@ -172,8 +172,120 @@ def HarmonyCorruption(batch,harmonic_content):
     # Given vector of chord/scale ids, corrupt based on harmonic distance. 
     pass
 
+
+
 # Copied for API consistency
 def MelodicLogCorruption(batch, attention_masks, t_val=None):
+    # Replaces tokens with a reciprocal log_2 / a similar pitch-based version random token from the same attribute category
+    # (pitch stays pitch, velocity stays velocity, etc.) rather than the full vocab.
+    # This is intentional as cross-category replacement would corrupt the sequence structure.
+    # Category is determined by token value via bucketize, not by position, so it stays correct
+    # even if a sequence has malformed tokens.
+    # Replacements ARE ordinal: the new id is drawn reciprocal log_2 over the
+    # category range WITH preference for ids near the original (or the opposite!). This is the
+    # primary difference from the other options.
+    batch_size = batch.shape[0]
+
+    category_starts = torch.tensor(
+        [tokenizer.PITCH_IDS_START + 1, tokenizer.VELOCITY_IDS_START + 1,
+         tokenizer.DURATION_IDS_START + 1, tokenizer.TIME_SHIFT_IDS_START + 1],
+        device=batch.device,
+    )
+    category_maxs = torch.tensor(
+        [tokenizer.VELOCITY_IDS_START - 1, tokenizer.DURATION_IDS_START - 1,
+         tokenizer.TIME_SHIFT_IDS_START - 1, tokenizer.VOCAB_SIZE - 1],
+        device=batch.device,
+    )
+    # Number of corruptable ids per category (= category width inclusive of
+    # both endpoints, since both are valid replacement targets).
+    category_sizes = category_maxs - category_starts + 1  # shape: [4]
+
+    # Per-position category id + validity mask. Same as Gaussian: bucketize
+    # lands PAD / mask / OOV tokens outside any window, so `valid` excludes
+    # them from being selected as a source position.
+    cat_idx = (torch.bucketize(batch, category_starts, right=True) - 1).clamp_(min=0)
+    min_bounds = category_starts[cat_idx]  # shape: [batch_size, seq_len]
+    max_bounds = category_maxs[cat_idx]    # shape: [batch_size, seq_len]
+    valid = attention_masks.bool() & (batch >= min_bounds) & (batch <= max_bounds)
+
+    # % of each sequence to be replaced with new tokens (broken down futher by token
+    # catagory).
+    if t_val is not None:
+        corruption_amounts = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
+        corruption_amounts = corruption_amounts.reshape(1, -1).expand(
+            batch_size, category_starts.numel()).contiguous()
+    else:
+        corruption_amounts = torch.rand(
+            batch_size, category_starts.numel(), device=batch.device,
+        )  # shape: [batch_size, 4]
+
+  
+    # Relative position inside category
+    rel = torch.where(valid, batch - min_bounds, 0)
+
+    
+    pitch_probs = new_melodic_distance_weighting(
+        rel, corruption_amounts[:,0]
+    )  # [B, T, K]
+
+  
+    other_probs = new_log_weighting(
+        rel, corruption_amounts[:,1:],
+    )  # [B, T, 3, K]
+
+        # Expand pitch_probs to have category dim
+    pitch_probs = pitch_probs.unsqueeze(2)   # [B, T, 1, K]
+
+    # Concatenate: [B, T, 4, K]
+    all_probs = torch.cat([pitch_probs, other_probs], dim=2)
+
+    # Broadcast validity:
+    # Only allow offsets staying inside category bounds
+    K = all_probs.shape[-1]
+    indices = torch.arange(K,device=batch.device).unsqueeze(0)
+    valid_prob_mask = indices < category_sizes.unsqueeze(-1) # [4 x K]
+    valid_prob_mask = valid_prob_mask.unsqueeze(0).unsqueeze(0) # [1, 1, 4, K]
+    
+    all_probs = all_probs * valid_prob_mask # mask out impossible probabilities
+
+    
+    # Expand cat_idx to match dims
+    idx = cat_idx.unsqueeze(-1).unsqueeze(-1)   # [B, T, 1, 1]
+    idx = idx.expand(-1, -1, 1, K)              # [B, T, 1, K]
+
+    # Select per-position distribution
+    probs = torch.gather(all_probs, dim=2, index=idx).squeeze(2)  # [B, T, K] 
+    probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8) #renormalize for any masking
+
+    # Sample new ids
+   
+    B, T, K = probs.shape
+
+    sampled_idx = torch.multinomial(
+        probs.view(-1, K),
+        num_samples=1,
+    ).view(B, T)
+
+    # add starts to relative position ids to get token ids again
+    new_ids = sampled_idx + category_starts[cat_idx]
+    
+    #This thing that is possibly obsolete by now?
+    applied_abs_delta = (new_ids - batch).abs()
+    abs_delta_sums = torch.zeros(
+        batch_size, category_starts.numel(), dtype=torch.long, device=batch.device,
+    )
+    abs_delta_sums.scatter_add_(dim=1, index=cat_idx, src=applied_abs_delta)  # shape: [batch_size, 4]
+
+    
+    corrupted = torch.where(valid,new_ids,batch.clone())
+
+
+
+    return corrupted, abs_delta_sums, corruption_amounts
+    
+
+# Copied for API consistency
+def OldMelodicLogCorruption(batch, attention_masks, t_val=None):
     # Replaces tokens with a reciprocal log_2 / a similar pitch-based version random token from the same attribute category
     # (pitch stays pitch, velocity stays velocity, etc.) rather than the full vocab.
     # This is intentional as cross-category replacement would corrupt the sequence structure.

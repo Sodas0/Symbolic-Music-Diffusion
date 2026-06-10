@@ -25,6 +25,7 @@ import dataloader
 import corruptors
 import gaussian_corruptors as gc
 import harmony
+from tqdm import tqdm
 
 try:
     import wandb
@@ -235,7 +236,7 @@ def evaluate(
     }
 
     n_seqs_seen = 0
-    for batch in loader:
+    for batch in tqdm(loader):
         x0          = batch['input_ids'].to(device)    # [B, S] ground truth
         corrupt_ids = batch['corrupt_ids'].to(device)  # [B, S]
         attn_mask   = batch['attention_mask'].to(device).bool()  # [B, S]
@@ -262,7 +263,7 @@ def evaluate(
         pred_pitch_vals = pred_vals[pitch_ids]
         true_pitch_vals = x0[pitch_ids]
         # Get distance
-        distances = mel_distance_table[0][torch.abs(true_pitch_vals - pred_pitch_vals).reshape(-1)]
+        distances = mel_distance_table[0][torch.abs(true_pitch_vals - pred_pitch_vals).to(torch.int64).reshape(-1)]
         
 
         n_seqs_seen += x0.shape[0]
@@ -299,7 +300,7 @@ def evaluate(
                     a['sum_dist'][bi]  += dist[pos].sum().item()
                     a['sum_exact'][bi] += exact[pos].sum().item()
                     a['n'][bi]         += pos.sum().item()
-                    a['sum_mel_dist']  += distances.sum().item()
+                    a['sum_mel_dist'][bi]  += distances.sum().item()
 
     print(f"\r>> Done. Evaluated {n_seqs_seen}/{n_files} sequences.          ")
 
@@ -364,8 +365,8 @@ def print_results(results: dict, run_label: str = '') -> None:
                     f"      t=[{lo:.2f},{min(hi,1.0):.2f})  "
                     f"mean_dist={bt['mean_dist']:.4f}  "
                     f"acc={bt['accuracy']*100:.1f}%  "
-                    f"n={n:,}"
-                    f"acc={bt['mean_mel_dist']:.4f}%  "
+                    f"n={n:,}   "
+                    f"mean_mel_dist={bt['mean_mel_dist']:.4f}%  "
                 )
     print(f"\n{'=' * 64}\n")
 

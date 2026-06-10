@@ -280,6 +280,8 @@ def sample_corruptor_mutual_information(
 DEFAULT_CORRUPTORS = [
     ("masking",          corruptors.MaskingCorruption,        {}),
     ("uniform",          corruptors.UniformCorruption,        {}),
+    ("MelodicLog",       corruptors.MelodicLogCorruption,     {}),
+    ("OldMelodicLog",    corruptors.OldMelodicLogCorruption,  {}),
     ("OG-gaussian",      gc.OGDiscreteGaussianCorruption,     {}),
     ("dense-D1",         gc.GaussianCorruptionDenseBase,      {"variant": "D1"}),
     ("dense-D2-mask",    gc.GaussianCorruptionDenseBase,      {"variant": "D2", "match": "mask"}),
