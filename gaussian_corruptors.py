@@ -57,27 +57,21 @@ def OGDiscreteGaussianCorruption(batch, attention_masks, t_val=None):
     # one below its category's `min`).
     valid = attention_masks.bool() & (batch >= min_bounds) & (batch <= max_bounds)  # shape: [batch_size, seq_len], dtype: bool
 
-    # Build the per-(sample, category) std deviations described by the
-    # `gaussian_standard_deviations` comment at the top of the function: one
-    # uniform draw in [0, num_tokens_for_attribute) per (sample, category)
-    # pair, where the per-category upper bound is just the size of the
-    # corruptable id range, i.e. `category_maxs - category_starts`.
-    # Note: torch.rand is uniform sampling
+    # time_step is the conditioning t the model sees, in [0, 1) -- the SAME
+    # convention as the dense Gaussian / D3PM / uniform corruptors. Random per
+    # (sample, category) for training; or the GIVEN per-category levels for the
+    # reverse sampler (t_val: [4]/[1,4] broadcast over the batch, or a scalar).
     category_width = (category_maxs - category_starts).float()  # shape: [4]
     if t_val is not None:
-        # Reverse-sampler path: corrupt at GIVEN per-category levels instead of
-        # random ones. t_val is the conditioning value the model sees, i.e. the
-        # normalized std returned below (= sigma / category_width), so we invert
-        # that: sigma = t_val * category_width. Accepts [4]/[1,4] (broadcast over
-        # the batch) or a scalar.
-        norm_std = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
-        norm_std = norm_std.reshape(1, -1).expand(batch_size, category_starts.numel()).contiguous()
-        gaussian_standard_deviations = norm_std * category_width
+        time_step = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
+        time_step = time_step.reshape(1, -1).expand(batch_size, category_starts.numel()).contiguous()
     else:
-        gaussian_standard_deviations = (
-            torch.rand(batch_size, category_starts.numel(), device=batch.device)
-            * (category_width / 2)
-        )  # shape: [batch_size, 4]
+        time_step = torch.rand(batch_size, category_starts.numel(), device=batch.device)  # shape: [batch_size, 4]
+    # Map the conditioning level to a std: t in [0, 1) -> sigma in [0, category_width/2).
+    # The upper bound is half the category width because at sigma = width/2 the
+    # add-and-clamp gaussian already saturates onto the category edges, so larger
+    # sigma adds no further information loss.
+    gaussian_standard_deviations = time_step * (category_width / 2)  # shape: [batch_size, 4]
 
     # Sample from a gaussian at every position in the sequence, then we scale each 
     # sample by the std for the catagory of that position.
@@ -121,18 +115,13 @@ def OGDiscreteGaussianCorruption(batch, attention_masks, t_val=None):
     )
     abs_delta_sums.scatter_add_(dim=1, index=cat_idx, src=applied_abs_delta)  # shape: [batch_size, 4]
 
-    # Normalize the std deviations to [0, 1) before returning. This way these can be used
-    # as t values for feeding the model.
-    normalized_gaussian_standard_deviations = (
-        gaussian_standard_deviations / category_width
-    )
-
     # Finally, we return:
-    #   - corrupt_batch:                the batch with rounded gaussian noise applied
-    #   - abs_delta_sums:               sum of |change actually applied| per (sample, category)
-    #   - gaussian_standard_deviations: per-(sample, category) std used for the noise,
-    #                                   normalized to [0, 1) by dividing by category width
-    return corrupt_batch, abs_delta_sums, normalized_gaussian_standard_deviations
+    #   - corrupt_batch:  the batch with rounded gaussian noise applied
+    #   - abs_delta_sums: sum of |change actually applied| per (sample, category)
+    #   - time_step:      per-(sample, category) conditioning level in [0, 1) -- the t
+    #                     the model conditions on (sigma = time_step * category_width/2).
+    #                     Same [0, 1) convention as the dense / D3PM / uniform corruptors.
+    return corrupt_batch, abs_delta_sums, time_step
 
 
 
@@ -485,6 +474,8 @@ def _build_d3pm_cumulative(K, device):
     """Cumulative kernels Qbar_t = Q_1 Q_2 ... Q_t for all t -> tensor [T, K, K].
 
     Mirrors the upstream cumulative-product construction with a linear beta schedule.
+
+    NOTE: Name can be confusing, this is creating the probability mass function (PMF).
     """
     betas = np.linspace(_D3PM_BETA_START, _D3PM_BETA_STOP, _D3PM_T)
     onestep = [_d3pm_gaussian_transition_mat(K, b, _D3PM_TRANSITION_BANDS) for b in betas]
@@ -500,7 +491,7 @@ def _build_d3pm_cumulative(K, device):
 def _get_d3pm_cumulative(K, device):
     key = (str(device), int(K))
     if key not in _D3PM_CACHE:
-        _D3PM_CACHE[key] = _build_d3pm_cumulative(K, device)
+        _D3PM_CACHE[key] = _build_d3pm_cumulative(K, device) # [T, K, K] -> [timestep t, original token i, prob of of transitioning to token j]
     return _D3PM_CACHE[key]
 
 
@@ -512,7 +503,7 @@ def _get_d3pm_cdf(K, device):
     """
     key = (str(device), int(K), "cdf")
     if key not in _D3PM_CACHE:
-        _D3PM_CACHE[key] = _get_d3pm_cumulative(K, device).cumsum(dim=-1)
+        _D3PM_CACHE[key] = _get_d3pm_cumulative(K, device).cumsum(dim=-1) # [T, K, K] matrix where each [t, k, j] element = prob that a token k has transitioned to any token <= j at timestep t 
     return _D3PM_CACHE[key]
 
 
@@ -535,6 +526,7 @@ def d3pm_entropy_curve(K, device="cpu", prior=None):
     Qbar = _get_d3pm_cumulative(K, device)                 # [T, K, K]
     if prior is None:
         return -(Qbar * torch.log(Qbar.clamp_min(1e-12))).sum(dim=-1).mean(dim=-1)
+    
     p = torch.as_tensor(prior, dtype=Qbar.dtype, device=device)        # [K]
     joint = p[None, :, None] * Qbar                        # [T, K, K] = p(x0)*q(xt|x0)
     p_xt = joint.sum(dim=1, keepdim=True)                  # [T, 1, K] = p(xt)
@@ -594,7 +586,7 @@ def _solve_d3pm_timestep(match, cat, device, n_tval=1001):
         raise ValueError(f"match must be 'mask' or 'uniform', got {match!r}")
 
     # Invert the (monotone) D3PM H-curve to find the matching timestep per t_val.
-    tsteps = np.round(np.interp(H_target, H_mono, np.arange(H_mono.shape[0]))).astype(np.int64)
+    tsteps = np.round(np.interp(H_target, H_mono, np.arange(H_mono.shape[0]))).astype(np.int64) # We interpolate for style-points, this gets rounded off later to one of the discrete set of transition matracies available.
     step = torch.tensor(tsteps, dtype=torch.long, device=device)       # [n_tval] in {0..T-1}
     _D3PM_SOLVE_CACHE[key] = step
     return step
@@ -665,13 +657,13 @@ def D3PMGaussianCorruption(batch, attention_masks, match=None, t_val=None):
         if not sel.any():
             continue
         cdf = _get_d3pm_cdf(K, batch.device)                  # [T, K, K] row-wise CDF
-        bsel, ssel = sel.nonzero(as_tuple=True)               # positions in this category
-        st = step[bsel, c]                                     # [n] timestep per position (>= 0)
-        x0_local = batch[bsel, ssel] - lo                      # [n] in 0..K-1
+        bsel, ssel = sel.nonzero(as_tuple=True)               # all n valid positions in this category
+        st = step[bsel, c]                                     # [n] timestep per sequence for the current catagory type
+        x0_local = batch[bsel, ssel] - lo                      # [n] get id of each token "normalized" within it's respective catagory range (0 - K-1)
         cdf_rows = cdf[st, x0_local]                           # [n, K] CDF of q(x_t | x_0)
         u = torch.rand(cdf_rows.shape[0], 1, device=batch.device)
-        samp_local = torch.searchsorted(cdf_rows, u).squeeze(1).clamp_(max=K - 1)  # inverse-CDF
-        corrupt_batch[bsel, ssel] = lo + samp_local
+        samp_local = torch.searchsorted(cdf_rows, u).squeeze(1).clamp_(max=K - 1)  # inverse-CDF (Get the index of the token with >= u cdf value)
+        corrupt_batch[bsel, ssel] = lo + samp_local # add back lo to get tokens back in original full-vocab range.
 
     applied_abs_delta = (corrupt_batch - batch).abs()
     abs_delta_sums = torch.zeros(

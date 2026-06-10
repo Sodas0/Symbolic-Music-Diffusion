@@ -200,47 +200,95 @@ def diversity_metrics(per_file: list[np.ndarray], seed: int = 0) -> dict:
     out: dict = {}
 
     # 1. Exact-duplicate check over full sequences (length included via tuple).
+    # Plain terms: are any two generated pieces identical, note-for-note? We make a
+    # comparable "fingerprint" of each piece and count how many remain once exact
+    # copies are merged together.
+    #   - tuple(s.tolist()): turn one piece (its list of token ids) into a tuple --
+    #     a fixed, comparable key we can drop into a set.
+    #   - {... for s in per_file}: a set stores only ONE copy of each identical
+    #     fingerprint, so exact-duplicate pieces collapse into a single entry.
+    #   - len(uniq) / n: distinct pieces divided by total pieces. 1.0 = every piece
+    #     is different; 0.5 = half the outputs are repeats of another piece.
     uniq = {tuple(s.tolist()) for s in per_file}
     out["unique_frac"] = len(uniq) / n
 
     # 2. Pairwise Hamming similarity on a common-length crop, subsampled.
+    # Plain terms: take two pieces, lay them side by side, and ask "what fraction of
+    # positions hold the exact same token?" Average that over many pairs. A high
+    # score means different pieces look alike position-for-position (low diversity).
     rng = np.random.default_rng(seed)
+    # Comparing every possible pair gets expensive with many pieces, so if there are
+    # more than _MAX_PAIRWISE of them, randomly pick that many (no repeats);
+    # otherwise use all of them. The fixed seed makes the pick the same every run.
     idx = (rng.choice(n, size=_MAX_PAIRWISE, replace=False)
            if n > _MAX_PAIRWISE else np.arange(n))
+    # Pieces can have different lengths; crop them all to the shortest one (L) so
+    # they line up position-for-position.
     L = min(len(per_file[i]) for i in idx)
+    # Stack the cropped pieces into a grid: one row per piece, one column per position.
     M = np.stack([per_file[i][:L] for i in idx])
     eq_counts = []
     for a in range(len(idx)):
         # Compare row a against all rows b>a in one vectorized shot.
+        # (M[a] == M[a+1:]) is a true/false grid of "does this position match?", and
+        # .mean(axis=1) turns each row into the fraction of matching positions --
+        # one similarity number per (a, b) pair. Using only b>a skips comparing a
+        # piece with itself and avoids counting each pair twice.
         if a + 1 < len(idx):
             eq_counts.append((M[a] == M[a + 1:]).mean(axis=1))
+    # Average all the per-pair similarities into one "how alike are the samples"
+    # score. If there were no pairs (a single piece) report not-a-number.
     out["pairwise_sim"] = float(np.concatenate(eq_counts).mean()) if eq_counts else float("nan")
 
     # 3. Within-sample event uniqueness (events = 4-tuples).
+    # Plain terms: inside ONE piece, how repetitive is it? Tokens come in groups of
+    # four (pitch, velocity, duration, time-shift) = one note/"event". We ask what
+    # fraction of a piece's notes are distinct. Low = the piece loops the same note.
     ratios = []
     for s in per_file:
+        # Drop any trailing tokens that don't complete a group of 4, then fold the
+        # flat list into rows of 4 so each row is one whole note.
         ev = s[: (len(s) // 4) * 4].reshape(-1, 4)
         if len(ev) == 0:
             continue
+        # distinct notes / total notes for this piece. The set {tuple(e) ...} keeps
+        # one copy of each note that appears, so its size is the count of distinct notes.
         ratios.append(len({tuple(e) for e in ev.tolist()}) / len(ev))
+    # Average that per-piece repetition score across all pieces.
     out["within_sample_uniq"] = float(np.mean(ratios)) if ratios else float("nan")
 
     # 4. Prefix-collision check.
-    k = _PREFIX_EVENTS * 4
+    # Plain terms: look only at how each piece STARTS (its first _PREFIX_EVENTS
+    # notes) and count how many distinct openings there are. This catches a softer
+    # collapse where many pieces begin the same way even if they later drift apart.
+    k = _PREFIX_EVENTS * 4                       # first _PREFIX_EVENTS notes = this many tokens
+    # Set of distinct opening segments; pieces with the same start merge into one.
     prefixes = {tuple(s[:k].tolist()) for s in per_file}
+    # Fraction of distinct openings: 1.0 = every piece opens differently.
     out["prefix_uniq_frac"] = len(prefixes) / n
 
     # 5. Per-category marginal entropy + coverage.
-    flat = np.concatenate(per_file)
+    # Plain terms: for each of the four token kinds, how varied are the values the
+    # model actually used? "Marginal" just means we pool every token of that kind
+    # from every piece and ignore order/position. Entropy is a single number for
+    # "how spread out" that usage is: 0 = always the same value, higher = many
+    # different values used fairly evenly (more diverse).
+    flat = np.concatenate(per_file)             # all tokens from all pieces in one big pool
     for name, lo, hi in _category_bounds():
+        # Keep only the tokens whose id falls inside this category's id range.
         sub = flat[(flat >= lo) & (flat <= hi)]
-        if len(sub) == 0:
+        if len(sub) == 0:                       # this category never appeared -> undefined
             out[f"H_{name}"] = float("nan")
             out[f"n_distinct_{name}"] = 0
             continue
+        # List each distinct id that was used and how many times it appeared.
         _, cnts = np.unique(sub, return_counts=True)
+        # Turn those counts into proportions (a probability distribution over ids).
         p = cnts / cnts.sum()
+        # Shannon entropy in bits, -sum(p * log2 p): low = the model leans on a few
+        # ids, high = it uses many ids evenly.
         out[f"H_{name}"] = float(-(p * np.log2(p)).sum())
+        # How many different ids of this category were used at all.
         out[f"n_distinct_{name}"] = int(len(cnts))
     return out
 
