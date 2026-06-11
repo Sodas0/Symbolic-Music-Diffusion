@@ -453,20 +453,20 @@ def _d3pm_gaussian_transition_mat(K, beta_t, transition_bands):
     stochastic (uniform stationary distribution).
     """
     bands = transition_bands if transition_bands else K - 1
-    mat = np.zeros((K, K), dtype=np.float64)
-    values = np.linspace(0.0, K - 1.0, K, endpoint=True)
-    values = values * 2.0 / (K - 1.0)
-    values = values[:bands + 1]
-    values = -values * values / beta_t
-    values = np.concatenate([values[:0:-1], values], axis=0)
-    values = scipy.special.softmax(values, axis=0)
-    values = values[bands:]
-    for k in range(1, bands + 1):
-        off_diag = np.full((K - k,), values[k], dtype=np.float64)
-        mat += np.diag(off_diag, k=k)
-        mat += np.diag(off_diag, k=-k)
-    diag = 1.0 - mat.sum(1)
-    mat += np.diag(diag, k=0)
+    mat = np.zeros((K, K), dtype=np.float64) # initalize matrix
+    values = np.linspace(0.0, K - 1.0, K, endpoint=True) # [K] K evenly spaced values from 0 to K-1 (the set of tokens for this catagory)
+    values = values * 2.0 / (K - 1.0) # [K]
+    values = values[:bands + 1] # [bands+1] For us this always gets all values, bands+1 = K
+    values = -values * values / beta_t # [bands+1]
+    values = np.concatenate([values[:0:-1], values], axis=0) # [2K-1] vector symbolizing (unnormalized) probability of transitioning to a given token distance (between 0 and K). So, values[len(values)//2+1] = prob of self-transition
+    values = scipy.special.softmax(values, axis=0) # [2K-1] vector is now normaized transition probs based on distance
+    values = values[bands:] # [bands+1], we now have transition probs per distance from 0 distance to K
+    for k in range(1, bands + 1): #Fill in the transition matrix along the diagonals from distant to close
+        off_diag = np.full((K - k,), values[k], dtype=np.float64) # Transition probs for values K-k distance away
+        mat += np.diag(off_diag, k=k) # Add the values to token transitions at the indicated distance
+        mat += np.diag(off_diag, k=-k) # Make it symetric (other set of tokens at that distance)
+    diag = 1.0 - mat.sum(1) # Self-transition = prob of not transiitoning to any other token
+    mat += np.diag(diag, k=0) 
     return mat
 
 
