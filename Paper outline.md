@@ -1,6 +1,6 @@
 # Abstract (all)
 
-# Introduction (Ian)
+# ~~Introduction (Ian)~~
 
 # Related Work (Ian)
 
@@ -12,16 +12,16 @@
 
 ### Masked (Soham)
 
-### Gaussians (Ian)
+### ~~Gaussians (Ian)~~
 
 ### Harmonic (Peter)
 
-## Training (Ian)
+## ~~Training (Ian)~~
 
 ## Evaluation
 ### Test-set eval (Aahad)
 
-### Generative eval (Ian)
+### ~~Generative eval (Ian)~~
 
 # Results 
 ## Training and Entropy (Ian)
