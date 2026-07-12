@@ -263,7 +263,8 @@ def sample_corruptor_mutual_information(
     mi = np.zeros((n_groups, t_vals.shape[0]))        # one MI estimate per (group, t)
     for j, t in enumerate(t_vals):
         # Corrupt every sequence once at this level (same t for all 4 categories).
-        corrupt = corruptor(ids, attn, t_val=[float(t)] * 4, **corruptor_kwargs)[0]
+        # Corruptors return (original_ids, corrupt_ids, ...); index 1 is corrupt_ids.
+        corrupt = corruptor(ids, attn, t_val=[float(t)] * 4, **corruptor_kwargs)[1]
         for g in range(n_groups):
             sl = slice(g * group_size, (g + 1) * group_size)   # this group's rows
             # Pool the group's sequences for one low-bias MI estimate.

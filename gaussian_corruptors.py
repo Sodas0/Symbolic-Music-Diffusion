@@ -101,27 +101,16 @@ def OGDiscreteGaussianCorruption(batch, attention_masks, t_val=None):
     shifted = torch.clamp(batch + rounded, min=min_bounds, max=max_bounds)
     corrupt_batch = torch.where(valid, shifted, batch)
 
-    # For each catagory we track sum(|change actually applied|) per sample --
-    # i.e. the post-clamp absolute delta, not the raw sampled noise. At a
-    # category boundary the clamp can shrink the magnitude of the change (e.g.
-    # noise of -10 on a token sitting 3 above its category min produces
-    # |delta| = 3, not 10), so this reports the change the model actually
-    # observes. PAD / mask / OOV positions contribute |delta| = 0 because
-    # corrupt_batch == batch there. One fused scatter_add along the seq dim,
-    # keyed by each token's category id.
-    applied_abs_delta = (corrupt_batch - batch).abs()
-    abs_delta_sums = torch.zeros(
-        batch_size, category_starts.numel(), dtype=torch.long, device=batch.device,
-    )
-    abs_delta_sums.scatter_add_(dim=1, index=cat_idx, src=applied_abs_delta)  # shape: [batch_size, 4]
-
     # Finally, we return:
+    #   - batch:          original_ids pass-through -- this corruptor does not alter
+    #                     the training target, so the input is returned unchanged
     #   - corrupt_batch:  the batch with rounded gaussian noise applied
-    #   - abs_delta_sums: sum of |change actually applied| per (sample, category)
+    #   - None:           prediction_mask slot -- this corruptor perturbs every
+    #                     non-PAD position, so the model scores everything
     #   - time_step:      per-(sample, category) conditioning level in [0, 1) -- the t
     #                     the model conditions on (sigma = time_step * category_width/2).
     #                     Same [0, 1) convention as the dense / D3PM / uniform corruptors.
-    return corrupt_batch, abs_delta_sums, time_step
+    return batch, corrupt_batch, None, time_step
 
 
 
@@ -352,26 +341,15 @@ def GaussianCorruptionDenseBase(batch, attention_masks, variant = "D1", match = 
     shifted = torch.clamp(batch + rounded, min=min_bounds, max=max_bounds)
     corrupt_batch = torch.where(valid, shifted, batch)
 
-    # For each catagory we track sum(|change actually applied|) per sample --
-    # i.e. the post-clamp absolute delta, not the raw sampled noise. At a
-    # category boundary the clamp can shrink the magnitude of the change (e.g.
-    # noise of -10 on a token sitting 3 above its category min produces
-    # |delta| = 3, not 10), so this reports the change the model actually
-    # observes. PAD / mask / OOV positions contribute |delta| = 0 because
-    # corrupt_batch == batch there. One fused scatter_add along the seq dim,
-    # keyed by each token's category id.
-    applied_abs_delta = (corrupt_batch - batch).abs()
-    abs_delta_sums = torch.zeros(
-        batch_size, category_starts.numel(), dtype=torch.long, device=batch.device,
-    )
-    abs_delta_sums.scatter_add_(dim=1, index=cat_idx, src=applied_abs_delta)  # shape: [batch_size, 4]
-
     # Finally, we return:
+    #   - batch:          original_ids pass-through -- this corruptor does not alter
+    #                     the training target, so the input is returned unchanged
     #   - corrupt_batch:  the batch with rounded gaussian noise applied
-    #   - abs_delta_sums: sum of |change actually applied| per (sample, category)
+    #   - None:           prediction_mask slot -- this corruptor perturbs every
+    #                     non-PAD position, so the model scores everything
     #   - time_step:      per-(sample, category) rate sampled uniformly in [0, 1),
     #                     used to derive σ via solve_std; this is the t the model conditions on
-    return corrupt_batch, abs_delta_sums, time_step
+    return batch, corrupt_batch, None, time_step
 
 
 # ---------------------------------------------------------------------------
@@ -393,7 +371,7 @@ def GaussianCorruptionDenseBase(batch, attention_masks, variant = "D1", match = 
 #   2. PAD / per-category MASK / out-of-category ids are never corrupted -- the
 #      same `valid` gating as the other corruptors. Upstream D3PM has no such tokens.
 #   3. We keep this repo's corruptor API: (batch, attention_masks) ->
-#      (corrupt_batch, abs_delta_sums, t_vals), with t_vals the timestep normalized
+#      (original_ids, corrupt_batch, prediction_mask-or-None, t_vals), with t_vals the timestep normalized
 #      to [0, 1] (= t / (T-1)) so the model conditions on it like the other methods.
 #      Upstream uses the integer timestep directly.
 #   4. Upstream hardcodes the pixel value range [0, 255]; we use [0, K-1] so the
@@ -596,7 +574,10 @@ def D3PMGaussianCorruption(batch, attention_masks, match=None, t_val=None):
     """Corrupt by sampling from the D3PM discretized-Gaussian cumulative kernel.
 
     Per-category (4 independent sub-problems), PAD/mask/OOV-preserving. Returns
-    (corrupt_batch, abs_delta_sums, t_vals) like the other corruptors.
+    (original_ids, corrupt_batch, None, t_vals) like the other corruptors;
+    original_ids is the untouched input (this corruptor does not alter the
+    training target) and the None fills the prediction_mask slot (every
+    position is scored).
 
     match=None        -> D3PM's native LINEAR-beta schedule. t_val ~ U(0,1) maps to
                          the timestep round(t * (T-1)).
@@ -665,14 +646,86 @@ def D3PMGaussianCorruption(batch, attention_masks, match=None, t_val=None):
         samp_local = torch.searchsorted(cdf_rows, u).squeeze(1).clamp_(max=K - 1)  # inverse-CDF (Get the index of the token with >= u cdf value)
         corrupt_batch[bsel, ssel] = lo + samp_local # add back lo to get tokens back in original full-vocab range.
 
-    applied_abs_delta = (corrupt_batch - batch).abs()
-    abs_delta_sums = torch.zeros(
-        B, ncat, dtype=torch.long, device=batch.device,
-    )
-    abs_delta_sums.scatter_add_(dim=1, index=cat_idx, src=applied_abs_delta)
-    return corrupt_batch, abs_delta_sums, t_vals
+    return batch, corrupt_batch, None, t_vals
 
 
+def print_d3pm_transition_matrices(t_from, t_to, kind="raw", category=0,
+                                   n=10, precision=4):
+    """Inspection helper: print the D3PM transition matrices for a timestep range.
+
+    Instead of dumping the full [K, K] matrix, each matrix is summarized as a
+    handful of source-state rows (the first n//2 and last n//2 of the K states),
+    and each row shows only its n largest transition probabilities, sorted
+    descending and labeled with their target state -- so a line reads
+    "row 3 | ->3:0.9861  ->2:0.0069  ->4:0.0069 ...": self-transition first,
+    then the decaying neighbor band.
+
+    Args:
+        t_from, t_to: inclusive range of timesteps to print, 0-based indices
+                      into the schedule (0 .. _D3PM_T-1). Timestep t corresponds
+                      to conditioning t_val = t / (_D3PM_T - 1) under the linear
+                      (match=None) schedule.
+        kind:     "raw"        -> the one-step matrix Q_t built from beta_t
+                  "cumulative" -> Qbar_t = Q_1 Q_2 ... Q_t (what sampling uses)
+        category: 0=pitch, 1=velocity, 2=duration, 3=time_shift. Selects the
+                  state count K (128 / 128 / 106 / 106).
+        n:        truncation width: show the n largest probabilities per row,
+                  and n rows total (first n//2 and last n//2). Rows/entries
+                  beyond the truncation are summarized, not printed.
+        precision: decimal places for printing. Entries that would print as
+                  all zeros at this precision are dropped and counted instead.
+    """
+    starts, maxs = _d3pm_category_bounds()
+    K = maxs[category] - starts[category] + 1
+    cat_name = ["pitch", "velocity", "duration", "time_shift"][category]
+
+    if not (0 <= t_from <= t_to <= _D3PM_T - 1):
+        raise ValueError(f"need 0 <= t_from <= t_to <= {_D3PM_T - 1}, "
+                         f"got ({t_from}, {t_to})")
+    if kind not in ("raw", "cumulative"):
+        raise ValueError(f"kind must be 'raw' or 'cumulative', got {kind!r}")
+
+    eps = 0.5 * 10.0 ** (-precision)  # below this an entry prints as 0.000...
+
+    def format_row(mat, i):
+        row = mat[i]
+        top = np.argsort(row)[::-1][:n]           # n largest, descending
+        top = [j for j in top if row[j] >= eps]   # drop the print-as-zero tail
+        cells = "  ".join(f"->{j:>3}:{row[j]:.{precision}f}" for j in top)
+        n_hidden = K - len(top)
+        if n_hidden:
+            hidden_mass = 1.0 - sum(row[j] for j in top)
+            tail = f"  (+{n_hidden} more, sum={max(hidden_mass, 0.0):.{precision}f})"
+        else:
+            tail = ""
+        return f"  row {i:>3} | {cells}{tail}"
+
+    # first n//2 and last n//2 source states (all of them if K <= n)
+    if K <= n:
+        row_ids = list(range(K))
+    else:
+        row_ids = list(range(n // 2)) + [None] + list(range(K - (n - n // 2), K))
+
+    betas = np.linspace(_D3PM_BETA_START, _D3PM_BETA_STOP, _D3PM_T)
+    if kind == "cumulative":
+        qbar = _get_d3pm_cumulative(K, "cpu").numpy()          # [T, K, K]
+
+    for t in range(t_from, t_to + 1):
+        if kind == "raw":
+            mat = _d3pm_gaussian_transition_mat(K, betas[t], _D3PM_TRANSITION_BANDS)
+            label = f"Q_{t} (one-step)"
+        else:
+            mat = qbar[t]
+            label = f"Qbar_{t} (cumulative Q_0..Q_{t})"
+        print(f"\n=== {label}  category={cat_name} (K={K})  "
+              f"beta_t={betas[t]:.2e}  t_val~{t / (_D3PM_T - 1):.4f} ===")
+        print(f"    self-transition p[0,0]={mat[0, 0]:.6f}  "
+              f"row-sum check={mat.sum(axis=1).mean():.6f}")
+        for i in row_ids:
+            if i is None:
+                print(f"  ... ({K - len(row_ids) + 1} rows omitted) ...")
+            else:
+                print(format_row(mat, i))
 
 
 
@@ -719,10 +772,9 @@ if __name__ == "__main__":
     CAT_MAXS   = [tokenizer.VELOCITY_IDS_START - 1, tokenizer.DURATION_IDS_START - 1,
                   tokenizer.TIME_SHIFT_IDS_START - 1, tokenizer.VOCAB_SIZE - 1]
 
-    def _check_invariants(name, original, corrupt, deltas, ts, attn):
+    def _check_invariants(name, original, corrupt, ts, attn):
         """Common invariants every corruption method must satisfy."""
         assert corrupt.shape == original.shape, f"[{name}] corrupt shape mismatch"
-        assert deltas.shape == (B, 4),          f"[{name}] deltas shape mismatch"
         assert ts.shape == (B, 4),              f"[{name}] time_step shape mismatch"
         assert (ts >= 0).all() and (ts <= 1).all(), f"[{name}] t out of [0, 1]"
 
@@ -742,18 +794,14 @@ if __name__ == "__main__":
             sub = corrupt[in_cat]
             assert (sub >= lo).all() and (sub <= hi).all(), \
                 f"[{name}] cat {c} token escaped its [{lo}, {hi}] window"
-        # abs_delta_sums equals per-category sum of |corrupt - original|.
-        for c, (lo, hi) in enumerate(zip(CAT_STARTS, CAT_MAXS)):
-            in_cat = (original >= lo) & (original <= hi)
-            expected = ((corrupt - original).abs() * in_cat).sum(dim=1)
-            assert torch.equal(deltas[:, c], expected), \
-                f"[{name}] abs_delta_sums[c={c}] != reconstructed per-cat sum"
         print(f"  [{name}] all invariants pass")
 
     # ---------- D1 forward (GaussianCorruptionDenseBase variant="D1") ----------
     print("\n=== GaussianCorruptionDenseBase(variant=\"D1\") ===")
-    c1, d1, t1 = GaussianCorruptionDenseBase(batch.clone(), attn.clone(), variant="D1")
-    _check_invariants("D1", batch, c1, d1, t1, attn)
+    o1, c1, m1, t1 = GaussianCorruptionDenseBase(batch.clone(), attn.clone(), variant="D1")
+    assert torch.equal(o1, batch), "[D1] original_ids pass-through must return the input unchanged"
+    assert m1 is None, "[D1] non-masking corruptors must return None in the prediction_mask slot"
+    _check_invariants("D1", batch, c1, t1, attn)
 
     # ---------- solve_std endpoints (D1's σ helper) ----------
     print("\n=== solve_std endpoints ===")
@@ -767,10 +815,12 @@ if __name__ == "__main__":
     # ---------- D2 forward, both match modes (variant="D2") ----------
     print("\n=== GaussianCorruptionDenseBase(variant=\"D2\") ===")
     for mode in ("mask", "uniform"):
-        c2, d2, t2 = GaussianCorruptionDenseBase(
+        o2, c2, m2, t2 = GaussianCorruptionDenseBase(
             batch.clone(), attn.clone(), variant="D2", match=mode,
         )
-        _check_invariants(f"D2 ({mode})", batch, c2, d2, t2, attn)
+        assert torch.equal(o2, batch), f"[D2 ({mode})] original_ids pass-through must return the input unchanged"
+        assert m2 is None, f"[D2 ({mode})] non-masking corruptors must return None in the prediction_mask slot"
+        _check_invariants(f"D2 ({mode})", batch, c2, t2, attn)
 
     # ---------- solve_std_info endpoints (D2's σ helper) ----------
     print("\n=== solve_std_info endpoints ===")
@@ -809,15 +859,15 @@ if __name__ == "__main__":
     n_runs = 10
     rates = {"D1": 0.0, "D2 mask": 0.0, "D2 uniform": 0.0}
     for _ in range(n_runs):
-        c, _, _ = GaussianCorruptionDenseBase(
+        _, c, _, _ = GaussianCorruptionDenseBase(
             big_batch.clone(), big_attn.clone(), variant="D1",
         )
         rates["D1"] += (c != big_batch).float().mean().item() / n_runs
-        c, _, _ = GaussianCorruptionDenseBase(
+        _, c, _, _ = GaussianCorruptionDenseBase(
             big_batch.clone(), big_attn.clone(), variant="D2", match="mask",
         )
         rates["D2 mask"] += (c != big_batch).float().mean().item() / n_runs
-        c, _, _ = GaussianCorruptionDenseBase(
+        _, c, _, _ = GaussianCorruptionDenseBase(
             big_batch.clone(), big_attn.clone(), variant="D2", match="uniform",
         )
         rates["D2 uniform"] += (c != big_batch).float().mean().item() / n_runs
@@ -828,6 +878,10 @@ if __name__ == "__main__":
         "D2 uniform-match should destroy more info per position than mask-match"
 
     print("\nAll smoke tests passed.")
+
+    print_d3pm_transition_matrices(0, 4)
+    print()
+    print_d3pm_transition_matrices(0, 4, kind="cumulative")
 
 
 

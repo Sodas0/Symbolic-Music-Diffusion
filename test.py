@@ -237,19 +237,34 @@ def evaluate(
 
     n_seqs_seen = 0
     for batch in loader:
-        x0          = batch['input_ids'].to(device)    # [B, S] ground truth
+        x0          = batch['original_ids'].to(device) # [B, S] ground truth = corruptor-defined target
         corrupt_ids = batch['corrupt_ids'].to(device)  # [B, S]
         attn_mask   = batch['attention_mask'].to(device).bool()  # [B, S]
         t_vals      = batch['t_vals'].to(device)       # [B, 4]
 
-        # prediction_mask: the dataloader sets this to the corruption mask for
-        # MaskingCorruption and None for every other corruptor. Passing it
-        # through makes the model copy visible tokens at unmasked positions
-        # (exactly what the ancestral sampler does at inference -- unmasked
-        # tokens are carried over, never re-predicted). Without it, the 'all'
-        # subset would score the model's raw logits at positions it was never
-        # trained to predict (training has zero loss/gradient there thanks to
-        # the same copy-through), which badly understates all-token accuracy.
+        # prediction_mask: the corruptor's third return, forwarded by the
+        # dataloader (MaskingCorruption's corruption mask; None for the
+        # substitution corruptors). Passing it through makes the model copy
+        # visible tokens at unmasked positions (exactly what the ancestral
+        # sampler does at inference -- unmasked tokens are carried over, never
+        # re-predicted). Without it, the 'all' subset would score the model's
+        # raw logits at positions it was never trained to predict (training has
+        # zero loss/gradient there thanks to the same copy-through), which
+        # badly understates all-token accuracy.
+        #
+        # CAVEAT (mistake corruptor / abstention masks): any position with
+        # prediction_mask == 0 is architecturally forced to copy its input, so
+        # it scores as automatically "correct" in the 'all' subset. For
+        # MaskingCorruption those positions are genuinely uncorrupted, so this
+        # is the intended behavior. But for corruptors that use the mask to
+        # ABSTAIN at positions with no ground truth (the mistake corruptor
+        # zeroes the velocity/duration slots of inserted notes), these forced
+        # copies are oracle-assisted freebies: they inflate 'all'-subset
+        # accuracy and shrink its mean distance. For honest reporting, exclude
+        # prediction_mask == 0 positions from the reported metrics whenever the
+        # mask marks abstention rather than "visibly uncorrupted" (the
+        # 'changed' subset is immune: forced copies have input == target and
+        # never enter it).
         pred_mask = batch['prediction_mask']
         if pred_mask is not None:
             pred_mask = pred_mask.to(device)

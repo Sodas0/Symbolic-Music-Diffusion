@@ -227,7 +227,7 @@ def _detect_kernel(corruption_label: str, match_arg: str):
                     if corruption_label.startswith("D3PMGaussianCorruption_") else None)
         match = detected if match_arg == 'auto' else (None if match_arg == 'none' else match_arg)
         return {
-            'renoise_fn': lambda idx, attn, tv: gc.D3PMGaussianCorruption(idx, attn, match=match, t_val=tv)[0],
+            'renoise_fn': lambda idx, attn, tv: gc.D3PMGaussianCorruption(idx, attn, match=match, t_val=tv)[1],
             't_start': 1.0,
             'tag': f"ancestral-d3pm-{match or 'linear'}",
             'desc': f"D3PM(match={match or 'linear'})",
@@ -236,14 +236,14 @@ def _detect_kernel(corruption_label: str, match_arg: str):
     # "DiscreteGaussianCorruption" is the legacy dir name from before the rename.
     if corruption_label in ("OGDiscreteGaussianCorruption", "DiscreteGaussianCorruption"):
         return {
-            'renoise_fn': lambda idx, attn, tv: gc.OGDiscreteGaussianCorruption(idx, attn, t_val=tv)[0],
+            'renoise_fn': lambda idx, attn, tv: gc.OGDiscreteGaussianCorruption(idx, attn, t_val=tv)[1],
             't_start': 1.0,
             'tag': "ancestral-OGdiscrete",
             'desc': "OGDiscreteGaussian",
         }
     if corruption_label == "GaussianCorruptionDenseBase_D1":
         return {
-            'renoise_fn': lambda idx, attn, tv: gc.GaussianCorruptionDenseBase(idx, attn, variant="D1", t_val=tv)[0],
+            'renoise_fn': lambda idx, attn, tv: gc.GaussianCorruptionDenseBase(idx, attn, variant="D1", t_val=tv)[1],
             't_start': 1.0,
             'tag': "ancestral-D1",
             'desc': "DenseD1",
@@ -252,7 +252,7 @@ def _detect_kernel(corruption_label: str, match_arg: str):
         dense_match = corruption_label[len("GaussianCorruptionDenseBase_D2_"):]  # 'mask'/'uniform'
         return {
             'renoise_fn': lambda idx, attn, tv: gc.GaussianCorruptionDenseBase(
-                idx, attn, variant="D2", match=dense_match, t_val=tv)[0],
+                idx, attn, variant="D2", match=dense_match, t_val=tv)[1],
             't_start': 1.0,
             'tag': f"ancestral-D2-{dense_match}",
             'desc': f"DenseD2(match={dense_match})",
@@ -262,7 +262,7 @@ def _detect_kernel(corruption_label: str, match_arg: str):
     # in-category ids (its t_val is that fraction in [0,1), so t_start=1.0).
     if corruption_label == "UniformCorruption":
         return {
-            'renoise_fn': lambda idx, attn, tv: corruptors.UniformCorruption(idx, attn, t_val=tv)[0],
+            'renoise_fn': lambda idx, attn, tv: corruptors.UniformCorruption(idx, attn, t_val=tv)[1],
             't_start': 1.0,
             'tag': "ancestral-uniform",
             'desc': "Uniform",
@@ -279,7 +279,7 @@ def _detect_kernel(corruption_label: str, match_arg: str):
     # SAME ancestral protocol as every other kernel for cross-method comparability.
     if corruption_label == "MaskingCorruption":
         return {
-            'renoise_fn': lambda idx, attn, tv: corruptors.MaskingCorruption(idx, attn, t_val=tv)[0],
+            'renoise_fn': lambda idx, attn, tv: corruptors.MaskingCorruption(idx, attn, t_val=tv)[1],
             't_start': 1.0,
             'tag': "ancestral-masking",
             'desc': "Masking",

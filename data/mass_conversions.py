@@ -1,8 +1,9 @@
 """Bulk conversion utilities for MAESTRO-style pipelines.
 
 Each ``folder_*`` function takes an input directory and an output directory,
-processing every matching file in the input folder. The ``partition_maestro``
-and ``standardize_note_count`` helpers handle dataset setup.
+processing every matching file in the input folder. The ``partition_maestro``,
+``partition_aria``, and ``standardize_note_count`` helpers handle dataset
+setup.
 
 Typical pipeline:
 
@@ -22,6 +23,7 @@ Typical pipeline:
 import csv
 import glob
 import os
+import random
 import shutil
 
 from tqdm import tqdm
@@ -62,6 +64,42 @@ def partition_maestro(input_dir, output_dir):
         src = os.path.join(input_dir, row["midi_filename"])
         dst = os.path.join(output_dir, split, os.path.basename(row["midi_filename"]))
         shutil.copy2(src, dst)
+
+
+def partition_aria(input_dir, output_dir, test_fraction=0.05, validation_fraction=0.05, seed=42):
+    """Partition the ARIA-MIDI dataset into train/test/validation folders.
+
+    ARIA ships as ``<input_dir>/data/<shard>/<id>_<n>.mid`` with no official
+    splits, so files are gathered recursively, shuffled with a seeded RNG, and
+    randomly assigned: ``test_fraction`` to test, ``validation_fraction`` to
+    validation, and the remainder to train. The three splits are disjoint
+    slices of the shuffled list, so each file lands in exactly one split.
+    Shard subdirectories are flattened (basenames are unique across shards);
+    files are copied into ``output_dir/<split>/<basename>``.
+    """
+    midi_paths = sorted(
+        glob.glob(os.path.join(input_dir, "**", "*.mid"), recursive=True)
+        + glob.glob(os.path.join(input_dir, "**", "*.midi"), recursive=True)
+    )
+    if not midi_paths:
+        raise FileNotFoundError(f"no MIDI files found under {input_dir}")
+
+    random.Random(seed).shuffle(midi_paths)
+
+    n = len(midi_paths)
+    n_test = int(n * test_fraction)
+    n_validation = int(n * validation_fraction)
+    splits = {
+        "test": midi_paths[:n_test],
+        "validation": midi_paths[n_test : n_test + n_validation],
+        "train": midi_paths[n_test + n_validation :],
+    }
+
+    for split, paths in splits.items():
+        split_dir = os.path.join(output_dir, split)
+        os.makedirs(split_dir, exist_ok=True)
+        for src in tqdm(paths, desc=f"partitioning ({split})"):
+            shutil.copy2(src, os.path.join(split_dir, os.path.basename(src)))
 
 
 def standardize_note_count(input_dir, output_dir, notes_per_segment=256):
@@ -111,11 +149,22 @@ def folder_midi_to_wav(input_dir, output_dir, sample_rate=44100, sf2_path=None):
 
 
 if __name__ == "__main__":
-    folder_text_to_midi(
-        "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/model_generated/tiny/D3PMGaussianCorruption/DIT_epoch=61_val=3.2756",
-        "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/generated_midi"
+    partition_aria(
+        "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/aria-midi-v1-deduped-ext",
+        "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/aria-partitioned",
     )
-    folder_midi_to_wav(
-        "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/generated_midi",
-        "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/generated_wavs"
-    )
+    for partion in ["test", "validation", "train"]:
+        standardize_note_count(
+            "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/aria-partitioned/"+partion,
+            "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/aria-standardized/"+partion
+        )
+    for partion in ["test", "validation", "train"]:
+        folder_midi_to_text(
+            "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/aria-standardized/"+partion,
+            "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/aria-text/"+partion
+        )
+
+    # folder_midi_to_wav(
+    #     "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/generated_midi",
+    #     "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/data/generated_wavs"
+    # )

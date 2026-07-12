@@ -29,7 +29,9 @@ def OldMaskingCorruption(batch, attention_masks, mask_ids, corruption_amounts):
         corrupt_batch[i, indices] = mask_ids_tensor[attr_types]
         corruption_mask[i, indices] = True
 
-    return corrupt_batch, corruption_mask  # return corruption mask to restrict loss to positions taht are actually masked.
+    # original_ids pass-through: this corruptor does not alter the training
+    # target, so it returns the input unchanged as the first element.
+    return batch, corrupt_batch, corruption_mask  # return corruption mask to restrict loss to positions taht are actually masked.
 
 
 def MaskingCorruption(batch, attention_masks, t_val=None):
@@ -92,8 +94,9 @@ def MaskingCorruption(batch, attention_masks, t_val=None):
     replacement = mask_ids[cat_idx]                                                    # shape: [batch_size, seq_len]
     corrupt_batch = torch.where(corruption_mask, replacement, batch)
 
-
-    return corrupt_batch, corruption_mask, corruption_amounts
+    # original_ids pass-through: this corruptor does not alter the training
+    # target, so it returns the input unchanged as the first element.
+    return batch, corrupt_batch, corruption_mask, corruption_amounts
 
 def UniformCorruption(batch, attention_masks, t_val=None):
     # Replaces tokens with a uniformly random token from the same attribute category
@@ -155,14 +158,10 @@ def UniformCorruption(batch, attention_masks, t_val=None):
     # Apply the replacement only where we have randomly selected a corruption will occur
     corrupt_batch = torch.where(to_corrupt, replacement, batch)
 
-    # Not stricly neccessary, just added for consistency with DiscreteGaussianCorruption
-    applied_abs_delta = (corrupt_batch - batch).abs()
-    abs_delta_sums = torch.zeros(
-        batch_size, category_starts.numel(), dtype=torch.long, device=batch.device,
-    )
-    abs_delta_sums.scatter_add_(dim=1, index=cat_idx, src=applied_abs_delta)  # shape: [batch_size, 4]
-
-    return corrupt_batch, abs_delta_sums, corruption_amounts
+    # original_ids pass-through: this corruptor does not alter the training
+    # target, so it returns the input unchanged as the first element. The None
+    # fills the prediction_mask slot -- every position is scored.
+    return batch, corrupt_batch, None, corruption_amounts
 
 
 def HarmonyCorruption(batch):
@@ -194,13 +193,28 @@ if __name__ == "__main__":
     ]
     mask_id_set = set(tokenizer.MASK_IDs)
 
+    def per_cat_delta_sums(original, corrupt):
+        """Per-(sample, category) sum of |corrupt - original|, computed locally.
+        (Corruptors no longer return abs_delta_sums; the tests that correlate
+        corruption level with realized change rebuild it here.)"""
+        starts_t = torch.tensor(
+            [tokenizer.PITCH_IDS_START + 1, tokenizer.VELOCITY_IDS_START + 1,
+             tokenizer.DURATION_IDS_START + 1, tokenizer.TIME_SHIFT_IDS_START + 1],
+            device=original.device,
+        )
+        ci = (torch.bucketize(original, starts_t, right=True) - 1).clamp_(min=0)
+        sums = torch.zeros(original.shape[0], 4, dtype=torch.long, device=original.device)
+        sums.scatter_add_(dim=1, index=ci, src=(corrupt - original).abs())
+        return sums
+
     print(f"Loaded batch: shape={tuple(input_ids.shape)}  device={device}")
 
     # -------------------------------------------------------------------------
     # MaskingCorruption
     # -------------------------------------------------------------------------
     print("\n=== MaskingCorruption ===")
-    corrupt_batch, corruption_mask, corruption_amounts = MaskingCorruption(input_ids, attention_mask)
+    original_ids, corrupt_batch, corruption_mask, corruption_amounts = MaskingCorruption(input_ids, attention_mask)
+    assert torch.equal(original_ids, input_ids), "original_ids pass-through must return the input unchanged"
 
     pad_ok = torch.equal(corrupt_batch[attention_mask == 0], input_ids[attention_mask == 0])
     # Every flipped position must contain one of the 4 mask token ids.
@@ -244,7 +258,10 @@ if __name__ == "__main__":
     # UniformCorruption
     # -------------------------------------------------------------------------
     print("\n=== UniformCorruption ===")
-    corrupt_batch, abs_delta_sums, corruption_amounts = UniformCorruption(input_ids, attention_mask)
+    original_ids, corrupt_batch, pred_mask_ret, corruption_amounts = UniformCorruption(input_ids, attention_mask)
+    assert torch.equal(original_ids, input_ids), "original_ids pass-through must return the input unchanged"
+    assert pred_mask_ret is None, "non-masking corruptors must return None in the prediction_mask slot"
+    abs_delta_sums = per_cat_delta_sums(input_ids, corrupt_batch)
 
     pad_ok = torch.equal(corrupt_batch[attention_mask == 0], input_ids[attention_mask == 0])
     leaked = any(bool((corrupt_batch == m).any().item()) for m in tokenizer.MASK_IDs)
@@ -256,11 +273,6 @@ if __name__ == "__main__":
         if in_band.any():
             stayed = bool(((corrupt_batch[in_band] >= lo) & (corrupt_batch[in_band] <= hi)).all().item())
             print(f"  {name:10s} stayed in [{lo},{hi}]: {stayed}  (n={int(in_band.sum())})")
-
-    abs_diff_sum = (input_ids - corrupt_batch).abs().sum().item()
-    delta_total  = abs_delta_sums.sum().item()
-    print(f"  delta reconcile (must be equal): {abs_diff_sum} == {delta_total} → {abs_diff_sum == delta_total}")
-    assert abs_diff_sum == delta_total
 
     probs_flat  = corruption_amounts.flatten().float()
     deltas_flat = abs_delta_sums.flatten().float()
@@ -273,9 +285,12 @@ if __name__ == "__main__":
     # DiscreteGaussianCorruption rate-matched behavior)
     # -------------------------------------------------------------------------
     print("\n=== GaussianCorruptionDenseBase (variant=D1) ===")
-    corrupt_batch, abs_delta_sums, gaussian_stds = gaussian_corruptors.GaussianCorruptionDenseBase(
+    original_ids, corrupt_batch, pred_mask_ret, gaussian_stds = gaussian_corruptors.GaussianCorruptionDenseBase(
         input_ids, attention_mask, variant="D1",
     )
+    assert torch.equal(original_ids, input_ids), "original_ids pass-through must return the input unchanged"
+    assert pred_mask_ret is None, "non-masking corruptors must return None in the prediction_mask slot"
+    abs_delta_sums = per_cat_delta_sums(input_ids, corrupt_batch)
 
     pad_ok = torch.equal(corrupt_batch[attention_mask == 0], input_ids[attention_mask == 0])
     leaked = any(bool((corrupt_batch == m).any().item()) for m in tokenizer.MASK_IDs)
@@ -287,11 +302,6 @@ if __name__ == "__main__":
         if in_band.any():
             stayed = bool(((corrupt_batch[in_band] >= lo) & (corrupt_batch[in_band] <= hi)).all().item())
             print(f"  {name:10s} stayed in [{lo},{hi}]: {stayed}  (n={int(in_band.sum())})")
-
-    abs_diff_sum = (input_ids - corrupt_batch).abs().sum().item()
-    delta_total  = abs_delta_sums.sum().item()
-    print(f"  delta reconcile (must be equal): {abs_diff_sum} == {delta_total} → {abs_diff_sum == delta_total}")
-    assert abs_diff_sum == delta_total
 
     stds_flat   = gaussian_stds.flatten().float()
     deltas_flat = abs_delta_sums.flatten().float()

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
@@ -28,22 +29,36 @@ MASK_IDs	= tokenizer.MASK_IDs # mask order: pitch, velocity, duration, time-shif
 class SymbolicMusicDataset(Dataset):
     """One example per __getitem__: a single fixed-length sequence.
 
+    ``source`` is either a folder of ``*.txt`` Structured MIDI files (one
+    file per sequence, tokenized on the fly) or a packed ``.npy`` file from
+    ``pack_dataset.py`` (shape [N, seq_len], uint16, PAD_ID-padded). The
+    packed array is memory-mapped, so workers share the OS page cache
+    instead of holding a copy each.
+
     Returns:
         input_ids:      LongTensor  [seq_len]   token ids, PAD-padded
         attention_mask: FloatTensor [seq_len]   1.0 at real tokens, 0.0 at PAD
     """
 
-    def __init__(self, folder: str | Path, seq_len: int = 1024):
-        self.folder  = Path(folder)
+    def __init__(self, source: str | Path, seq_len: int = 1024):
+        self.source  = Path(source)
         self.seq_len = seq_len
-        self.files = sorted(self.folder.glob("*.txt"))
+        if self.source.suffix == ".npy":
+            self.packed = np.load(self.source, mmap_mode="r")
+            self.files = None
+        else:
+            self.packed = None
+            self.files = sorted(self.source.glob("*.txt"))
 
     def __len__(self) -> int:
-        return len(self.files)
+        return len(self.files) if self.packed is None else self.packed.shape[0]
 
     def __getitem__(self, idx: int) -> dict:
-        # load and tokenize the target file
-        ids: torch.Tensor = tokenizer.tokenize(self.files[idx])
+        # load and tokenize the target file / packed row
+        if self.packed is None:
+            ids: torch.Tensor = tokenizer.tokenize(self.files[idx])
+        else:
+            ids = torch.from_numpy(self.packed[idx].astype(np.int64))
 
         # build attention_mask (1.0 for real tokens, 0.0 for PAD)
         attention_mask: torch.Tensor = torch.where(ids == PAD_ID, 0.0, 1.0)
@@ -56,6 +71,22 @@ class SymbolicMusicDataloader(DataLoader):
     Thin DataLoader wrapper that applies `corruptor` to each batch before
     yielding it. All other DataLoader kwargs (batch_size, shuffle, num_workers,
     pin_memory, drop_last, collate_fn, ...) pass through to the parent.
+
+    Corruptors return (original_ids, corrupt_ids, prediction_mask, t_vals).
+    The yielded batch carries `original_ids` -- the training target -- alongside
+    the raw `input_ids` from the dataset. Train/test code should compare
+    predictions against `original_ids`, not `input_ids`: the two are identical
+    for the current pass-through corruptors, but a corruptor is free to define
+    its own target (e.g. mistake simulation).
+
+    `prediction_mask` is None for corruptors where the model scores every
+    position (uniform / Gaussian / D3PM). MaskingCorruption returns its
+    corruption mask there (1 = masked, predict; 0 = visible, copy through), and
+    the mistake corruptor will return 0 at the velocity/duration slots of
+    inserted notes so the model architecturally abstains where no ground truth
+    exists. Positions with prediction_mask == 0 are forced to copy their input
+    token, so their targets in `original_ids` must equal the corrupt input
+    there.
 
     Optional `corruptor_variant` / `corruptor_sub_variant` are forwarded to the
     corruptor as `variant=` / `match=` kwargs whenever they are non-None. Used
@@ -77,28 +108,24 @@ class SymbolicMusicDataloader(DataLoader):
             self._corruptor_kwargs["variant"] = corruptor_variant
         if corruptor_sub_variant is not None:
             self._corruptor_kwargs["match"] = corruptor_sub_variant
-        # MaskingCorruption's second return is the per-position corruption mask
-        # (meant to be passed straight through to the model as `prediction_mask`).
-        # All other corruptors return `abs_delta_sums` there and want
-        # `prediction_mask=None` -- the model scores every position because at
-        # inference time there's no oracle telling it which tokens were perturbed.
-        # Compared by name to avoid a circular `import corruptors` here.
-        self._is_masking = corruptor.__name__ == 'MaskingCorruption'
-
     def __iter__(self):
         for batch in super().__iter__():
-            corrupt_ids, second, t_vals = self.corruptor(
+            # `original_ids` is the training target (the y the model is scored
+            # against). Every corruptor returns it as its first element; the
+            # current corruptors pass the input through unchanged, but a
+            # corruptor may also transform the target itself (e.g. mistake
+            # simulation, where the clean input becomes the target of a
+            # mistake-corrupted sequence). The third return is the
+            # prediction_mask (or None), passed straight through to
+            # DIT.forward.
+            original_ids, corrupt_ids, prediction_mask, t_vals = self.corruptor(
                 batch['input_ids'], batch['attention_mask'],
                 **self._corruptor_kwargs,
             )
-            if self._is_masking:
-                prediction_mask, abs_delta_sums = second, None
-            else:
-                prediction_mask, abs_delta_sums = None, second
             yield {
                 **batch,
+                'original_ids':    original_ids,
                 'corrupt_ids':     corrupt_ids,
-                'abs_delta_sums':  abs_delta_sums,
                 'prediction_mask': prediction_mask,
                 't_vals':          t_vals,
             }

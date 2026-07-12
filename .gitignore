@@ -11,5 +11,10 @@ logs/
 /data/model_generated
 /data/generated_midi
 /data/generated_wavs
-data/aria-midi-v1-deduped-ext.tar.gz
 eval_results/
+data/aria-midi-v1-deduped-ext.tar.gz
+/data/aria-midi-v1-deduped-ext/
+/data/aria-packed/
+/data/aria-standardized/
+/data/aria-text/
+/data/piano-synmist-master/

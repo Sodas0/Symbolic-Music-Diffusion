@@ -78,10 +78,15 @@ def build_category_table(vocab_size: int) -> torch.Tensor:
 
   0 = PAD, 1 = pitch, 2 = velocity, 3 = duration, 4 = time-shift. Category-
   specific mask tokens (<pMASK>/<vMASK>/<dMASK>/<tMASK>) sit at the start of
-  each content range and inherit that range's category. Boundaries come from
-  tokenizer.py and are the source of truth for the partitioning.
+  each content range and inherit that range's category. The <NUL> mistake
+  token (tokenizer.MISTAKE_ID) lives outside every content range (so the
+  corruptors never touch it) but is assigned the pitch category here so the
+  logit allow-mask lets pitch positions predict it (insertion targets) and
+  NUL inputs get pitch conditioning. Boundaries come from tokenizer.py and
+  are the source of truth for the partitioning.
   """
   categories = torch.zeros(vocab_size, dtype=torch.long)
+  categories[tokenizer.MISTAKE_ID] = 1 # NUL values are pitch values
   categories[tokenizer.PITCH_IDS_START      : tokenizer.VELOCITY_IDS_START  ] = 1
   categories[tokenizer.VELOCITY_IDS_START   : tokenizer.DURATION_IDS_START  ] = 2
   categories[tokenizer.DURATION_IDS_START   : tokenizer.TIME_SHIFT_IDS_START] = 3
@@ -515,6 +520,14 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
 
     # For absorbing state, we only want to predict masked positions, so we need to prevent
     # other predictions
+
+    # INVARIANT -- prediction_mask must stay post-network: it is applied here, on the
+    # final logits, and must NEVER be fed into the transformer blocks / embeddings /
+    # conditioning above. For the mistake corruptor the mask is ORACLE information
+    # (mask==0 at the velocity/duration slots of inserted notes is equivalent to
+    # "this note is an insertion" -- the very thing the pitch slot must learn to
+    # detect). Because the network never sees the mask, the NUL decision is trained
+    # honestly; wiring the mask in as an input feature would leak the label.
 
     # For every position where prediction_mask = 0, set all cells in the voccab dimension of x
     # equal to -inf except for the token indicated by the input (indices). After softmax this

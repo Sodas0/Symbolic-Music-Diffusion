@@ -17,11 +17,14 @@ import torch
 # Vocabulary
 # ---------------------------------------------------------------------------
 PAD_TOKEN  = '<EOS>'
-
+MISTAKE_TOKEN = '<NUL>'
 # stoi / itos. Conventional order:
 #   index 0       -> PAD
-#   index 1       -> MASK
-#   ...           -> content tokens (pitches, velocities, durations, time-shifts)
+#   index 1       -> MISTAKE (<NUL>: marks inserted-note targets for the mistake
+#                    corruptor; sits OUTSIDE every category content window so all
+#                    corruptors pass it through untouched, like the MASK tokens)
+#   then per category: <MASK> token followed by that category's content tokens
+#   (pitches, velocities, durations, time-shifts)
 
 TIME_BINS = np.concatenate([ # duration and time-shift bins
     np.linspace(0.0, 0.98, 50),    # Short:  50 tokens, 20 ms step
@@ -32,8 +35,9 @@ PITCH_BINS      = [p for p in range(128)]
 VELOCITY_BINS   = [v for v in range(128)]
 
 PAD_ID      = 0
+MISTAKE_ID  = 1
 MASK_IDs    = []
-VOCAB_SIZE  = 2*len(TIME_BINS) + len(PITCH_BINS) + len(VELOCITY_BINS) + 1 + 4 # 1 for pad 4 for masks
+VOCAB_SIZE  = 2*len(TIME_BINS) + len(PITCH_BINS) + len(VELOCITY_BINS) + 1 + 4 + 1 # 1 for pad 4 for masks 1 for mistake
 
 
 stoi: dict[str, int] = {}
@@ -43,7 +47,10 @@ itos: dict[int, str] = {}
 reserved = 0
 stoi[PAD_TOKEN] = PAD_ID
 itos[PAD_ID] = PAD_TOKEN
-reserved += 1
+
+stoi[MISTAKE_TOKEN] = MISTAKE_ID
+itos[MISTAKE_ID] = MISTAKE_TOKEN
+reserved += 2
 
 PITCH_IDS_START = reserved
 stoi["<pMASK>"] = PITCH_IDS_START # add the pitch mask token at the start of the pitch vocab partition

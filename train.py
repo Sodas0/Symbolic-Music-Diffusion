@@ -148,8 +148,8 @@ def main(train_config, model_config, model_size):
   print(f">> batch_size={train_config.batch_size}  accum_steps={train_config.accum_steps}  "
         f"effective_batch={eff_bs}")
 
-  train_set = "./data/textro/train"
-  validation_set = "./data/textro/validation"
+  train_set = "./data/aria-packed/train.npy"
+  validation_set = "./data/aria-packed/validation.npy"
 
   train_dataset = dataloader.SymbolicMusicDataset(train_set)
   val_dataset   = dataloader.SymbolicMusicDataset(validation_set)
@@ -200,11 +200,11 @@ def main(train_config, model_config, model_size):
     for batch in train_loader:
 
       x         = batch["corrupt_ids"].to(device)
-      y         = batch["input_ids"].to(device)
+      y         = batch["original_ids"].to(device)  # corruptor-defined target (pass-through of input_ids for current corruptors)
       attn_mask = batch["attention_mask"].to(device)
       t_vals    = batch["t_vals"].to(device)
       pred_mask = batch["prediction_mask"]
-      if pred_mask is not None: 
+      if pred_mask is not None:
         pred_mask = pred_mask.to(device)
 
       # AMP: under this context, eligible ops (Linear / matmul / SDPA / GELU / ...) run
@@ -227,9 +227,14 @@ def main(train_config, model_config, model_size):
             y.reshape(-1),
             reduction='none',
         ).reshape(B, S)
-        n_tokens_predicted = attn_mask if pred_mask is None else (attn_mask*pred_mask)
-        n_tokens_predicted = n_tokens_predicted.sum().clamp(min=1)
-        loss = (loss_per_pos * attn_mask).sum() / n_tokens_predicted
+        # Numerator and denominator use the same predicted-position mask (the
+        # ignore_index equivalent). Copy-through positions (prediction_mask==0)
+        # contribute exactly 0 CE anyway when target == input, but masking the
+        # numerator too guarantees a target that disagrees with its forced
+        # copy-through input can never inject inf into the loss.
+        pred_positions = attn_mask if pred_mask is None else (attn_mask*pred_mask)
+        n_tokens_predicted = pred_positions.sum().clamp(min=1)
+        loss = (loss_per_pos * pred_positions).sum() / n_tokens_predicted
 
       # Gradient accumulation: dividing by accum_steps makes the *sum* of the per-microbatch
       # gradients match (approximately) the gradient of one big batch of size
@@ -267,7 +272,7 @@ def main(train_config, model_config, model_size):
     with torch.no_grad(), torch.amp.autocast(device_type='cuda', dtype=amp_dtype, enabled=use_amp):
       for batch in val_loader:
         x         = batch["corrupt_ids"].to(device)
-        y         = batch["input_ids"].to(device)
+        y         = batch["original_ids"].to(device)  # corruptor-defined target (pass-through of input_ids for current corruptors)
         attn_mask = batch["attention_mask"].to(device)
         t_vals    = batch["t_vals"].to(device)
         pred_mask = batch["prediction_mask"]
@@ -281,10 +286,11 @@ def main(train_config, model_config, model_size):
             y.reshape(-1),
             reduction='none',
         ).reshape(B, S)
-        n_tokens_predicted = attn_mask if pred_mask is None else (attn_mask*pred_mask)
-        n_tokens_predicted = n_tokens_predicted.sum().clamp(min=1)
-    
-        val_loss_sum += (loss_per_pos * attn_mask).sum().item()
+        # Same predicted-position masking as the training loss (see comment there).
+        pred_positions = attn_mask if pred_mask is None else (attn_mask*pred_mask)
+        n_tokens_predicted = pred_positions.sum().clamp(min=1)
+
+        val_loss_sum += (loss_per_pos * pred_positions).sum().item()
         val_tokens   += n_tokens_predicted.item()
 
     val_loss = val_loss_sum / max(val_tokens, 1)
