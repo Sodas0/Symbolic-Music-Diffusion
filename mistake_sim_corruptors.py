@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader, Dataset
 
 
 
+_UNIFORM_PRIORS_DEFAULT_PATH = "data/uniform_entropy_priors.npz"
 
 _D3PM_T = 1000                 # number of diffusion timesteps (upstream uses 1000)
 _D3PM_BETA_START = 1e-5        # linear beta start (see "low-end resolution" note above;
@@ -183,33 +184,8 @@ def _solve_d3pm_timestep(match, cat, device, n_tval=1001):
     return step
 
 
-def D3PMGaussianCorruption(batch, attention_masks, match=None, t_val=None):
-    """Corrupt by sampling from the D3PM discretized-Gaussian cumulative kernel.
-
-    Per-category (4 independent sub-problems), PAD/mask/OOV-preserving. Returns
-    (original_ids, corrupt_batch, prediction_mask, t_vals) like the other
-    corruptors. For the mistake corruptor, original_ids will be the
-    corruption-aligned target (clean notes + NUL rows at insertions) and
-    prediction_mask will be 0 at the velocity/duration slots of inserted notes
-    (forcing copy-through so no loss propagates there) and 1 everywhere else.
-
-    match=None        -> D3PM's native LINEAR-beta schedule. t_val ~ U(0,1) maps to
-                         the timestep round(t * (T-1)).
-    match in {"mask",
-              "uniform"} -> H-matched schedule. t_val ~ U(0,1) is the information
-                         fraction the model conditions on; it is mapped (per
-                         category, under the EMPIRICAL prior) to the D3PM timestep
-                         whose conditional entropy H(X0|Xt) equals the reference
-                         mask (t*H_data) or uniform-kernel H-curve at that t_val.
-                         t_vals = the sampled t_val (parallels D2's t semantics).
-
-    t_val=None        -> sample the conditioning level as above (training).
-    t_val=[p,v,d,t]   -> corrupt at the GIVEN per-category levels (shape [4] or
-                         [1, 4], broadcast over the batch; a scalar is also accepted
-                         and broadcast to all 4 categories). Used by the reverse
-                         sampler to re-noise an x0 prediction to specific levels.
-                         (For match modes each category's level still maps to that
-                         category's own timestep via its remap, as in training.)
+def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None):
+    """
     """
     B = batch.shape[0]
     starts, maxs = _d3pm_category_bounds()
@@ -232,6 +208,17 @@ def D3PMGaussianCorruption(batch, attention_masks, match=None, t_val=None):
         t_vals = t_vals.reshape(1, -1).expand(B, ncat).contiguous()
     else:
         t_vals = torch.rand(B, ncat, device=batch.device)
+    
+    # 1.5. get the proportion of pitch corruption that will come from each of 
+    # insertions, deletions, and substitutions for each item in the batch
+    method_values= torch.rand(B, 3, device=batch.device) # 3 = inserts, deletes, subs
+    method_proportions = torch.softmax(method_values, 1)
+
+    # 1.6. At infrence we want to give the model the 'option' to add notes, but we don't
+    # want to force it to do so. Therefore, sometimes, we want null to be represented
+    # in the data but not indicate a removed token.
+    portion_of_excess_nulls = torch.rand(B, 1, device=batch.device) * 0.5 # 0.5 means at most 50% of notes will have a null token added afterward
+
 
     # 2. Map t_vals -> diffusion timestep `step` per the schedule.
     if match is None:
@@ -244,15 +231,40 @@ def D3PMGaussianCorruption(batch, attention_masks, match=None, t_val=None):
             idx = (t_vals[:, c] * (n_tval - 1)).round().long().clamp_(0, n_tval - 1)
             step[:, c] = lut[idx]
 
-    # 3. Apply the transition (sample x_t from the kernel rows; see loop below).
     corrupt_batch = batch.clone()
+
+    # 3. Apply insertions and deletions
+    # Insertions
+    # TODO CONSIDER: if we don't invalidate inserted positions, then some will get deleted
+    # this results in a note which appears as null and has correct value null and the
+    # proportion of these would scale with the t-value... So maybe we don't need to
+    # add additional nulls?
+    sel = valid & (cat_idx == 0) # insertions are pitch mistakes (kinda)
+    insert_rng = torch.rand(B, batch.shape[1], device=batch.device)
+    insert_thresh = (t_vals[:, 0] * method_proportions[:, 0]).unsqueeze(1)  # [B, 1]; col 1 = inserts
+    insert_positions = sel & (insert_rng < insert_thresh)
+    # TODO: time-shift logic is complicated here. How do we preserve overall time as closely as possible
+    # when making an insertion?
+
+    # Deletions
+    sel = valid & (cat_idx == 0) # applys only to the pitch catagory
+    # u ~ U(0,1) at every position; AND-ing with `sel` below means only valid pitch
+    # positions can ever qualify for deletion. P(delete) = pitch t_val * delete share.
+    delete_rng = torch.rand(B, batch.shape[1], device=batch.device)
+    delete_thresh = (t_vals[:, 0] * method_proportions[:, 1]).unsqueeze(1)  # [B, 1]; col 1 = deletes
+    delete_positions = sel & (delete_rng < delete_thresh)
+    b_del_pos, s_del_pos = delete_positions.nonzero(as_tuple=True)
+    corrupt_batch[b_del_pos, s_del_pos] = tokenizer.MISTAKE_ID
+    valid = valid & ~delete_positions # We don't want to substitute deleted notes
+
+    # 4. Apply the subsitutions (sample x_t from the kernel rows; see loop below).
     # one sub-problem per attribute category (each has its own K / kernel)
     for c, (lo, K) in enumerate(zip(starts, Ks)):
         sel = valid & (cat_idx == c)
         if not sel.any():
             continue
         cdf = _get_d3pm_cdf(K, batch.device)                  # [T, K, K] row-wise CDF
-        bsel, ssel = sel.nonzero(as_tuple=True)               # all n valid positions in this category
+        bsel, ssel = sel.nonzero(as_tuple=True)               # all n valid positions in this category, bsel = batch indices, ssel = sequence indices
         st = step[bsel, c]                                     # [n] timestep per sequence for the current catagory type
         x0_local = batch[bsel, ssel] - lo                      # [n] get id of each token "normalized" within it's respective catagory range (0 - K-1)
         cdf_rows = cdf[st, x0_local]                           # [n, K] CDF of q(x_t | x_0)
