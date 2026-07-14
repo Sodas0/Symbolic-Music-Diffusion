@@ -122,8 +122,15 @@ class SymbolicMusicDataloader(DataLoader):
                 batch['input_ids'], batch['attention_mask'],
                 **self._corruptor_kwargs,
             )
+            # Recompute the attention mask from the corruptor's target: a
+            # corruptor may restructure the sequence (e.g. mistake-sim
+            # insertions drop the original padding and add notes), making the
+            # dataset's mask positionally stale. Only PAD is masked out --
+            # every other token (including <NUL> mistake markers) is attended.
+            attention_mask = torch.where(original_ids == PAD_ID, 0.0, 1.0)
             yield {
                 **batch,
+                'attention_mask':  attention_mask,
                 'original_ids':    original_ids,
                 'corrupt_ids':     corrupt_ids,
                 'prediction_mask': prediction_mask,

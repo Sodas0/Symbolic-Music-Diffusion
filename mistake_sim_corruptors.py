@@ -184,6 +184,262 @@ def _solve_d3pm_timestep(match, cat, device, n_tval=1001):
     return step
 
 
+_TIMESHIFT_SEC_CACHE: dict = {}  # cached per-device bin-value lookup tables (seconds)
+
+
+def timeshift_token_to_sec(token):
+    """Time-shift token id(s) -> the delay in seconds the token represents.
+
+    Accepts a python int or a LongTensor of full-vocab time-shift content ids
+    (TIME_SHIFT_IDS_START+1 .. VOCAB_SIZE-1) and returns the bin value in
+    seconds (float for an int input, FloatTensor of the same shape for a tensor
+    input). This is just TIME_BINS[token - TIME_SHIFT_IDS_START - 1].
+
+    NOTE: ids outside the time-shift content range (pad/mask/other categories)
+    are the caller's responsibility to filter out first -- they would index a
+    wrong bin (or wrap around, for tensor inputs) rather than raise.
+    """
+    if isinstance(token, torch.Tensor):
+        key = str(token.device)
+        if key not in _TIMESHIFT_SEC_CACHE:
+            _TIMESHIFT_SEC_CACHE[key] = torch.tensor(
+                tokenizer.TIME_BINS, dtype=torch.float32, device=token.device)
+        return _TIMESHIFT_SEC_CACHE[key][token - (tokenizer.TIME_SHIFT_IDS_START + 1)]
+    return float(tokenizer.TIME_BINS[int(token) - (tokenizer.TIME_SHIFT_IDS_START + 1)])
+
+
+def sec_to_timeshift_token(sec):
+    """Delay in seconds -> nearest time-shift token id (inverse of
+    timeshift_token_to_sec, up to quantization).
+
+    Accepts a python number or a FloatTensor and returns an int / LongTensor of
+    full-vocab time-shift content ids. The TIME_BINS grid is non-uniform
+    (20ms / 100ms / 1s regions), so "nearest" is found by bucketizing against
+    the midpoints between consecutive bins. Values outside [0, 20] sec clamp
+    to the first / last bin.
+    """
+    if isinstance(sec, torch.Tensor):
+        key = (str(sec.device), "mid")
+        if key not in _TIMESHIFT_SEC_CACHE:
+            bins = tokenizer.TIME_BINS
+            _TIMESHIFT_SEC_CACHE[key] = torch.tensor(
+                (bins[1:] + bins[:-1]) / 2.0, dtype=torch.float32, device=sec.device)
+        idx = torch.bucketize(sec.float(), _TIMESHIFT_SEC_CACHE[key])
+        return tokenizer.TIME_SHIFT_IDS_START + 1 + idx
+    idx = int(np.abs(tokenizer.TIME_BINS - float(sec)).argmin())
+    return tokenizer.TIME_SHIFT_IDS_START + 1 + idx
+
+
+def _apply_insertion_mistakes(batch, valid, cat_idx, t_vals, method_proportions):
+    """Insert whole mistake notes at random note slots, rebuilding the batch.
+
+    Assumes each sequence is contiguous [pitch, vel, dur, shift] tuples starting
+    at position 0, followed only by PAD (so `valid.sum(1)` is divisible by 4 and
+    position % 4 identifies the category).
+
+    Returns (batch, corrupt_batch, valid, cat_idx, corruption_mask), all [B, S]
+    and re-aligned to the rebuilt sequences:
+        batch:           new TARGET -- real notes keep ALL original values;
+                         inserted notes are [NUL, rand vel, rand dur, NUL]
+                         (NUL shift = ground truth "this note takes no time")
+        corrupt_batch:   what the model sees -- like batch, but inserted notes
+                         get a random real pitch and a share of the preceding
+                         real note's shift (that note's own shift shrinks so
+                         the group total is preserved); leading mistakes get a
+                         uniform random shift
+        valid:           recomputed over CORRUPT_BATCH: flags positions the
+                         later corruption stages may act on. 1 at all real
+                         content including inserted pitch/shift (fair game for
+                         further deletion/substitution); 0 at PAD and at
+                         inserted vel/dur (already uniform random, and they
+                         must stay identical to the target for the masked loss)
+        cat_idx:         structural (position % 4; rows are note-aligned)
+        corruption_mask: 1 everywhere except inserted vel/dur slots (= the
+                         prediction_mask: no ground truth exists there)
+    """
+    B, S = batch.shape
+    dev = batch.device
+    starts, maxs = _d3pm_category_bounds()
+
+    # 1. Determine how many insertions each sequence gets: one coin flip per
+    #    valid pitch token, at P = pitch t_val * insertion share, so the
+    #    count scales with the valid (non-buffer) sequence length.
+    sel = valid & (cat_idx == 0)
+    insert_rng = torch.rand(B, S, device=dev)
+    insert_thresh = (t_vals[:, 0] * method_proportions[:, 0]).unsqueeze(1)   # [B, 1]; col 0 = inserts
+    n_ins = (sel & (insert_rng < insert_thresh)).sum(1)                      # [B] insertions per sequence
+
+    # 2. Reserve space for originals + insertions, EXCLUDING the buffer/PAD
+    #    region (we never insert mistakes into it). Work at note granularity:
+    #    each row has n_notes original notes + n_ins mistakes = total_slots
+    #    4-token slots. The working width is the widest row's token count.
+    n_notes = valid.sum(1) // 4                                              # [B] original notes per row
+    total_slots = n_notes + n_ins                                            # [B] note slots after insertion
+    max_slots = int(total_slots.max())
+    W = 4 * max_slots
+
+    # 3. Pick WHICH slots hold mistakes: n_ins[b] unique, uniformly random
+    #    slots among row b's total_slots[b]. Rank a uniform sample per slot
+    #    (out-of-range slots forced to +inf so they are never picked); the
+    #    n_ins smallest ranks win -- equivalent to sampling without replacement.
+    slot_id = torch.arange(max_slots, device=dev)                            # [max_slots]
+    slot_in_range = slot_id < total_slots[:, None]                           # [B, max_slots] this just 0s pad/EOS slots
+    r = torch.rand(B, max_slots, device=dev).masked_fill(~slot_in_range, float("inf"))
+    order = r.argsort(1)                     # [B, max_slots] slot indices, smallest draw first
+    # order[b, :n_ins[b]] are the winning slots; flag them directly:
+    # is_mistake_slot[b, order[b, k]] = (k < n_ins[b])
+    is_mistake_slot = torch.zeros(B, max_slots, dtype=torch.bool, device=dev)
+    is_mistake_slot.scatter_(dim=1, index=order, src=(slot_id < n_ins[:, None]))             # [B, max_slots] puts 1 at each randomly selected position 
+
+    # 4. Fill the slots with the original notes in order: the j-th
+    #    non-mistake slot of row b receives original note j (running count via
+    #    cumsum). Original PAD is dropped automatically -- no slot was reserved
+    #    for it. Expand slot-level indices to token level with pos = 4*slot+off
+    #    and gather.
+    keep_slot = slot_in_range & ~is_mistake_slot                             # slot that should hold original notes
+    src_note = keep_slot.long().cumsum(1) - 1                                # [B, max_slots] which original note should fill each slot (note, if the first note is a NUL then the first value is -1, we will fix this later)
+    slot_of_tok = torch.arange(W, device=dev) // 4                           # [W] assigns each set of 4 tokens to the same note index
+    off_of_tok = torch.arange(W, device=dev) % 4                             # [W] 0=pitch 1=vel 2=dur 3=shift to select the right type of token to put in each slot
+    src_pos = (4 * src_note[:, slot_of_tok] + off_of_tok).clamp_(0, S - 1)   # [B, W] convert from note-level granularity to token-level granularity. Clamp keeps us from getting negative indecies or indecies that don't exist.
+    keep_tok = keep_slot[:, slot_of_tok]           # [B, W] slot-level keep mask -> token level (each slot's flag repeated 4x) so 4 1s for every note being keept.
+    copied = batch.gather(1, src_pos)              # [B, W] copied[b, t] = batch[b, src_pos[b, t]]. Has garbage extra note copies where keep_tok is False. We will fix this momentarily.
+    pad = torch.full_like(copied, tokenizer.PAD_ID)
+    long_seq = torch.where(keep_tok, copied, pad)  # [B, W] originals in kept slots, PAD elsewhere (many 'original' copies may still occupy mistake slots)
+    long_seq[is_mistake_slot[:, slot_of_tok]] = tokenizer.MISTAKE_ID         # mistakes = [NUL, NUL, NUL, NUL] (finally we have a sequence with originals and mistakes places appropriately.)
+
+    # 5. Pad/slice back to the fixed length S: rows shorter than S keep their
+    #    PAD tail; tokens pushed past S-1 fall off the right.
+    if W < S: # Just in case num_pads > num_inserts across the whole batch
+        long_seq = torch.cat([long_seq, torch.full((B, S - W), tokenizer.PAD_ID,
+                                                   dtype=long_seq.dtype, device=dev)], dim=1)
+    batch = long_seq[:, :S].contiguous() # Assign new sequence (with insertions) to the batch
+
+    # 6. Masks, computed while inserted notes are still all-NUL (that is what
+    #    identifies them): the vel/dur slots of inserted notes have no ground
+    #    truth, so they are excluded from the loss (corruption_mask = 0) and
+    #    from downstream deletion/substitution (valid = 0, applied at the end).
+    off = torch.arange(S, device=dev) % 4
+    is_null = batch == tokenizer.MISTAKE_ID
+    ins_veldur = is_null & ((off == 1) | (off == 2))
+    corruption_mask = torch.ones(B, S, dtype=torch.long, device=dev)
+    corruption_mask[ins_veldur] = 0
+
+    # 7. Give inserted notes plausible vel/dur values (uniform over each
+    #    category's tokens). These land in the TARGET too: with the loss masked
+    #    out, the model is forced to copy them through, and target==input keeps
+    #    that copy consistent.
+    for c in (1, 2):
+        m = is_null & (off == c)
+        batch[m] = torch.randint(starts[c], maxs[c] + 1, (int(m.sum()),), device=dev)
+
+    # 7.5. Create the corrupted copy NOW: it shares the rebuilt structure and
+    #    the inserted vel/dur (copy-through slots). Everything from here on is
+    #    written to ONE of the two copies -- shifts (step 8) and pitches
+    #    (step 9) go to corrupt_batch only; the target keeps NUL there.
+    corrupt_batch = batch.clone()
+
+    # 8. Inserted time-shifts, at note-slot granularity (slot s = tokens
+    #    4s..4s+3, so slot pitch = batch[:, 0::4], slot shift = batch[:, 3::4]).
+    #    Two cases:
+    #      (a) LEADING mistakes (no real note anywhere before them in the row):
+    #          there is no timing to borrow, so their shift token is sampled
+    #          uniformly, like vel/dur were.
+    #      (b) all other mistakes: the closest real note BEFORE a run of
+    #          mistakes has its shift D split randomly among itself + that run
+    #          (normalized Exp(1) draws = uniform over the simplex), so the
+    #          group's total time stays D up to bin quantization.
+    #    Written into corrupt_batch ONLY. The target keeps the original shift
+    #    on real notes and NUL on inserted notes, so the ground truth reads
+    #    "restore the real note's full shift, and this note takes no time".
+    n_slots = S // 4
+    slot_ids = torch.arange(n_slots, device=dev)                     # [n_slots]
+    slot_pitch = batch[:, 0::4]                                      # [B, n_slots] each slot's pitch token
+    shifts = batch[:, 3::4]                                          # [B, n_slots] TARGET shift tokens (read-only here: the source of original D values)
+    c_shifts = corrupt_batch[:, 3::4]                                # [B, n_slots] CORRUPT shift tokens (view -- writes hit corrupt_batch)
+    mistake_slot = slot_pitch == tokenizer.MISTAKE_ID                # [B, n_slots]
+    real_slot = (slot_pitch >= starts[0]) & (slot_pitch <= maxs[0])  # [B, n_slots] real notes (PAD slots are neither)
+    # index of the closest real slot at-or-before each slot; -1 = none yet.
+    # cummax carries the latest real slot's index rightward.
+    prev_real = torch.cummax(torch.where(real_slot, slot_ids, -1), dim=1).values  # [B, n_slots] puts the slot index (id) of the last real-note slot in each non-insert position. -1 at insert positions which get over-written by the cummax except at the very start.
+
+    # (a) leading mistakes: uniform random shift token (corrupt only)
+    lead = mistake_slot & (prev_real < 0)                            # [B, n_slots] True at leading mistake slots
+    c_shifts[lead] = torch.randint(starts[3], maxs[3] + 1, (int(lead.sum()),), device=dev) # insert random time-shift tokens
+
+    # (b) each remaining mistake belongs to the group of its preceding real
+    #     slot; the real slot belongs to its own group. Split each group's D
+    #     proportionally to per-slot Exp(1) draws -- a group-wise softmax:
+    #     positive weight per slot, normalized by the group's weight total
+    #     (groups with no mistakes get share = D, and the shift round-trips to
+    #     the same token unchanged).
+
+    # which slots take part in a split: real notes + non-leading mistakes
+    member = (real_slot | mistake_slot) & (prev_real >= 0)           # [B, n_slots] bool
+    # each slot's group key = the slot index of its group's real note
+    group = prev_real.clamp(min=0)                                   # [B, n_slots] (clamp: give inital mistakes a legal dummy key)
+
+    # -- each group's time budget D, broadcast to all its members --
+    # read from `shifts` (the TARGET view): real notes still hold their
+    # original, un-split shift tokens there.
+    safe_shifts = torch.where(real_slot, shifts, starts[3])          # [B, n_slots] shift tokens, with a legal dummy token (0 secs) at non-real slots (value never used)
+    slot_secs = timeshift_token_to_sec(safe_shifts)                  # [B, n_slots] secs: meaningful at real slots only 
+    D = slot_secs.gather(1, group)                                   # [B, n_slots] secs: every slot now holds ITS GROUP's real-note total
+
+    # -- random partition weights, normalized within each group --
+    u = torch.rand(B, n_slots, device=dev).clamp_min(1e-12)          # [B, n_slots] uniform draws (clamp: -log(0) = inf)
+    e = -torch.log(u)                                                # [B, n_slots] Exp(1) draws = unnormalized partition weights. This prevents any bias twoard equal timeshift splits between notes
+    e = e * member                                                   # [B, n_slots] zero out non-members so they add nothing to any group
+    group_sum = torch.zeros(B, n_slots, device=dev)                  # [B, n_slots] accumulator
+    group_sum.scatter_add_(1, group, e)                              # group_sum[b, group[b,s]] += e[b,s]: each group's weight total, stored at its key slot. Non-key/non-first positions of the group get the value 0
+    denom = group_sum.gather(1, group)                               # [B, n_slots] each slot's group total, broadcast back to the members. So now the total value of the group is recorded at each group member position.
+    frac = e / denom.clamp_min(1e-12)                                # [B, n_slots] this slot's fraction of its group (sums to 1 within a group)
+
+    # -- assign each member its share of the group's time --
+    # Quantizing each share independently lets rounding errors accumulate (a
+    # group of tiny shares can collectively round its whole D away). Instead,
+    # snap the group's CUMULATIVE boundaries to the grid and give each member
+    # the difference of consecutive snapped boundaries. The errors telescope:
+    # the diffs sum to the last boundary, which is exactly D. Caveat: the grid
+    # is non-uniform (20ms/100ms/1s regions), so a diff whose two boundaries
+    # straddle a region border may itself be off-grid and re-quantize with up
+    # to half the coarser bin of error; boundaries within one region (e.g. any
+    # group with D <= 0.98s) are exact.
+    share = frac * D                                                 # [B, n_slots] secs (exact, pre-quantization)
+    cum_sum = share.cumsum(1)                                            # [B, n_slots] running total along the whole row
+    cum_sum_at_key = cum_sum.gather(1, group)                                # [B, n_slots] running total at each member's group key
+    share_at_key = share.gather(1, group)                            # [B, n_slots] the key slot's own share
+    boundary = cum_sum - (cum_sum_at_key - share_at_key)                     # [B, n_slots] cumulative share WITHIN the group (first member = own share, last member = D). We subtract everything except the position's own value from the cum_sum at each position.
+    bq = timeshift_token_to_sec(sec_to_timeshift_token(boundary))    # [B, n_slots] boundary snapped to the token grid (monotone, so diffs stay >= 0)
+    prev_bq = torch.cat([torch.zeros(B, 1, device=dev), bq[:, :-1]], dim=1)  # [B, n_slots] the previous member's snapped boundary...
+    prev_bq = torch.where(real_slot, 0.0, prev_bq)                   # ...except a group's FIRST member (its real note) starts from boundary 0
+    c_shifts[member] = sec_to_timeshift_token((bq - prev_bq)[member])  # member's share = diff of snapped boundaries -> token, into CORRUPT (leading mistakes & PAD untouched)
+
+    # 9. Inserted pitches: in the corrupted copy they become random real
+    #    pitches (what the erroneous note sounds like). The target keeps NUL
+    #    there -- that IS the ground truth ("remove this note").
+    b_p, s_p = (is_null & (off == 0)).nonzero(as_tuple=True) # get all inserted pitches
+    corrupt_batch[b_p, s_p] = torch.randint(starts[0], maxs[0] + 1, (b_p.numel(),), device=dev) # set them to random uniform values
+
+    # 10. Recompute bookkeeping for the rebuilt sequences. `valid` flags the
+    #     positions of CORRUPT_BATCH that the later corruption stages may act
+    #     on: all real content -- including inserted pitches and time-shifts,
+    #     which are fair game for further deletion/substitution -- except
+    #     inserted vel/dur. Those are excluded only because they are already
+    #     uniform random (more noise adds nothing) and must stay identical
+    #     between input and target so the masked loss has nothing to propagate.
+    #     cat_idx is structural now (position % 4): the rebuilt rows are
+    #     note-aligned, and a value-based lookup would misfile the target's
+    #     NUL tokens. The bounds check runs on corrupt_batch (real tokens at
+    #     inserted positions; PAD tail fails it and drops out).
+    cat_idx = off.expand(B, S)
+    category_starts = torch.tensor(starts, device=dev)
+    category_maxs = torch.tensor(maxs, device=dev)
+    valid = ((corrupt_batch >= category_starts[cat_idx]) & (corrupt_batch <= category_maxs[cat_idx])
+             & corruption_mask.bool())
+
+    return batch, corrupt_batch, valid, cat_idx, corruption_mask
+
+
 def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None):
     """
     """
@@ -197,7 +453,7 @@ def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None):
     cat_idx = (torch.bucketize(batch, category_starts, right=True) - 1).clamp_(min=0)
     min_bounds = category_starts[cat_idx]
     max_bounds = category_maxs[cat_idx]
-    valid = attention_masks.bool() & (batch >= min_bounds) & (batch <= max_bounds)
+    valid = attention_masks.bool() & (batch >= min_bounds) & (batch <= max_bounds) # Note: we assume here that no mistakes (null pitches) have been introduced prior to this
 
     # 1. Get the per-(sample, category) conditioning t_vals: provided levels, or
     #    sample t ~ U(0,1) when training. This is schedule-agnostic -- `match` only
@@ -214,12 +470,6 @@ def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None):
     method_values= torch.rand(B, 3, device=batch.device) # 3 = inserts, deletes, subs
     method_proportions = torch.softmax(method_values, 1)
 
-    # 1.6. At infrence we want to give the model the 'option' to add notes, but we don't
-    # want to force it to do so. Therefore, sometimes, we want null to be represented
-    # in the data but not indicate a removed token.
-    portion_of_excess_nulls = torch.rand(B, 1, device=batch.device) * 0.5 # 0.5 means at most 50% of notes will have a null token added afterward
-
-
     # 2. Map t_vals -> diffusion timestep `step` per the schedule.
     if match is None:
         step = (t_vals * (_D3PM_T - 1)).round().long().clamp_(0, _D3PM_T - 1)
@@ -231,20 +481,13 @@ def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None):
             idx = (t_vals[:, c] * (n_tval - 1)).round().long().clamp_(0, n_tval - 1)
             step[:, c] = lut[idx]
 
-    corrupt_batch = batch.clone()
 
     # 3. Apply insertions and deletions
-    # Insertions
-    # TODO CONSIDER: if we don't invalidate inserted positions, then some will get deleted
-    # this results in a note which appears as null and has correct value null and the
-    # proportion of these would scale with the t-value... So maybe we don't need to
-    # add additional nulls?
-    sel = valid & (cat_idx == 0) # insertions are pitch mistakes (kinda)
-    insert_rng = torch.rand(B, batch.shape[1], device=batch.device)
-    insert_thresh = (t_vals[:, 0] * method_proportions[:, 0]).unsqueeze(1)  # [B, 1]; col 1 = inserts
-    insert_positions = sel & (insert_rng < insert_thresh)
-    # TODO: time-shift logic is complicated here. How do we preserve overall time as closely as possible
-    # when making an insertion?
+    # Insertions: rebuild the sequences with mistake notes at random note slots
+    # (see _apply_insertion_mistakes for the step-by-step). Everything the
+    # sections below index against comes back re-aligned.
+    batch, corrupt_batch, valid, cat_idx, corruption_mask = _apply_insertion_mistakes(
+        batch, valid, cat_idx, t_vals, method_proportions)
 
     # Deletions
     sel = valid & (cat_idx == 0) # applys only to the pitch catagory
@@ -266,11 +509,15 @@ def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None):
         cdf = _get_d3pm_cdf(K, batch.device)                  # [T, K, K] row-wise CDF
         bsel, ssel = sel.nonzero(as_tuple=True)               # all n valid positions in this category, bsel = batch indices, ssel = sequence indices
         st = step[bsel, c]                                     # [n] timestep per sequence for the current catagory type
-        x0_local = batch[bsel, ssel] - lo                      # [n] get id of each token "normalized" within it's respective catagory range (0 - K-1)
+        # x0 is read from CORRUPT_BATCH, not the target: they are identical at
+        # every position untouched by insertion, but at inserted pitch/shift
+        # positions the target holds NUL (outside every kernel's range) while
+        # corrupt holds the real token the extra noise should be applied to.
+        x0_local = corrupt_batch[bsel, ssel] - lo              # [n] get id of each token "normalized" within it's respective catagory range (0 - K-1)
         cdf_rows = cdf[st, x0_local]                           # [n, K] CDF of q(x_t | x_0)
         u = torch.rand(cdf_rows.shape[0], 1, device=batch.device)
         samp_local = torch.searchsorted(cdf_rows, u).squeeze(1).clamp_(max=K - 1)  # inverse-CDF (Get the index of the token with >= u cdf value)
         corrupt_batch[bsel, ssel] = lo + samp_local # add back lo to get tokens back in original full-vocab range.
 
-    return batch, corrupt_batch, None, t_vals
+    return batch, corrupt_batch, corruption_mask, t_vals
 
