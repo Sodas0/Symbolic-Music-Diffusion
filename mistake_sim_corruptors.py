@@ -512,7 +512,8 @@ def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None):
         # x0 is read from CORRUPT_BATCH, not the target: they are identical at
         # every position untouched by insertion, but at inserted pitch/shift
         # positions the target holds NUL (outside every kernel's range) while
-        # corrupt holds the real token the extra noise should be applied to.
+        # corrupt holds the real token the extra noise should be applied to 
+        # (should at least for time-shift, no cost for others so we don't bother to exclude them).
         x0_local = corrupt_batch[bsel, ssel] - lo              # [n] get id of each token "normalized" within it's respective catagory range (0 - K-1)
         cdf_rows = cdf[st, x0_local]                           # [n, K] CDF of q(x_t | x_0)
         u = torch.rand(cdf_rows.shape[0], 1, device=batch.device)
