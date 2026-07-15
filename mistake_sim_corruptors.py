@@ -289,7 +289,7 @@ def _apply_insertion_mistakes(batch, valid, cat_idx, t_vals, method_proportions)
     # order[b, :n_ins[b]] are the winning slots; flag them directly:
     # is_mistake_slot[b, order[b, k]] = (k < n_ins[b])
     is_mistake_slot = torch.zeros(B, max_slots, dtype=torch.bool, device=dev)
-    is_mistake_slot.scatter_(dim=1, index=order, src=(slot_id < n_ins[:, None]))             # [B, max_slots] puts 1 at each randomly selected position 
+    is_mistake_slot.scatter_(dim=1, index=order, src=(slot_id < n_ins[:, None]))             # [B, max_slots] puts 1 at each randomly selected position
 
     # 4. Fill the slots with the original notes in order: the j-th
     #    non-mistake slot of row b receives original note j (running count via
