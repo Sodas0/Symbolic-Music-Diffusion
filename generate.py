@@ -19,7 +19,10 @@ Generates sequences by running the trained DIT as a reverse-diffusion
          the model's OWN forward kernel (keeps every input in-distribution). The
          kernel + its schedule (D3PM `match`, dense `variant`) are auto-detected
          from the checkpoint path; works for the gaussian corruptors (D3PM,
-         DiscreteGaussian, dense D1/D2), Uniform, and Masking. For the masking
+         DiscreteGaussian, dense D1/D2), Uniform, Masking, and MistakeSim (which
+         re-noises by inserting/deleting whole mistake notes + substitutions;
+         each x0 prediction is first compacted by removing NUL-pitch notes,
+         and the model conditions on 6 t dims instead of 4). For the masking
          kernel the per-step prediction is restricted to currently-MASK positions
          (copy-through the rest), matching how the model was trained; the re-noise
          re-masks a fresh random fraction (a ReMDM-style remasking process), which
@@ -35,6 +38,7 @@ process is the corruption applied by corruptors.py / gaussian_corruptors.py.
 """
 
 import argparse
+import dataclasses
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,6 +47,7 @@ import torch
 
 import corruptors
 import gaussian_corruptors as gc
+import mistake_sim_corruptors as msc
 import model as model_lib
 import tokenizer
 
@@ -79,8 +84,33 @@ _CORRUPTOR_OVERRIDES = {
     "d1":           "GaussianCorruptionDenseBase_D1",
     "d2_mask":      "GaussianCorruptionDenseBase_D2_mask",
     "d2_uniform":   "GaussianCorruptionDenseBase_D2_uniform",
-    "og":           "OGDiscreteGaussianCorruption",
+    "og":                  "OGDiscreteGaussianCorruption",
+    "mistake_sim":         "MistakeSimCorruptionV1",
+    "mistake_sim_mask":    "MistakeSimCorruptionV1_mask",
+    "mistake_sim_uniform": "MistakeSimCorruptionV1_uniform",
 }
+
+
+def _compact_nul_notes(seq: torch.Tensor) -> torch.Tensor:
+    """Remove NUL-pitch notes from note-aligned sequences, left-shifting the
+    survivors and PAD-filling the freed tail.
+
+    The mistake-sim model marks "this note should not exist" by predicting NUL
+    at the pitch slot. The mistake corruptor (used as the ancestral re-noise
+    kernel) requires clean input -- contiguous real-note tuples followed only by
+    PAD -- so every x0 prediction is compacted before re-noising, and the final
+    prediction is compacted before saving.
+    """
+    B, S = seq.shape
+    pitch = seq[:, 0::4]                                          # [B, S/4] each slot's pitch token
+    keep = (pitch != tokenizer.MISTAKE_ID) & (pitch != tokenizer.PAD_ID)
+    dest = keep.long().cumsum(1) - 1                              # kept slot k moves to slot dest[k]
+    out = torch.full_like(seq, tokenizer.PAD_ID)
+    b_idx, s_idx = keep.nonzero(as_tuple=True)
+    d = dest[b_idx, s_idx]
+    for off in range(4):
+        out[b_idx, 4 * d + off] = seq[b_idx, 4 * s_idx + off]
+    return out
 
 
 def sample_tokens(logits: torch.Tensor, temperature: float):
@@ -114,7 +144,7 @@ def sample_tokens(logits: torch.Tensor, temperature: float):
 @torch.no_grad()
 def generate(model, device, *, sequence_type, sampler, steps, temperature,
              num_samples, seq_len, renoise_fn=None, t_start=1.0,
-             ancestral_pred_masked=False):
+             ancestral_pred_masked=False, ancestral_compact_nul=False):
     """Run the reverse-diffusion sampler; return a [num_samples, seq_len] LongTensor.
 
     For the 'ancestral' sampler, `renoise_fn(idx, attn, t_vec)` re-noises an x0
@@ -145,10 +175,13 @@ def generate(model, device, *, sequence_type, sampler, steps, temperature,
     # The 'confidence' sampler passes a prediction_mask so the model only
     # predicts not-yet-revealed positions and copies committed ones through;
     # the 'resample' sampler passes None and predicts every position.
-    def predict(current, t, pred_mask):
-        sigma = torch.full((B, 4), t, device=device)
+    def predict(current, t, pred_mask, cur_attn=None):
+        # sigma width follows the model's conditioning contract (4 for the
+        # per-category kernels, 6 for mistake-sim); every dim anneals together.
+        sigma = torch.full((B, model.corrupt_dims), t, device=device)
         logits = model(indices=current, sigma=sigma,
-                       attention_mask=attn, prediction_mask=pred_mask)
+                       attention_mask=attn if cur_attn is None else cur_attn,
+                       prediction_mask=pred_mask)
         return sample_tokens(logits, temperature)
 
     # ----------------------------------------------------------------------
@@ -168,14 +201,24 @@ def generate(model, device, *, sequence_type, sampler, steps, temperature,
             # rest through (matches training); dense/uniform kernels predict all.
             pred_mask = (torch.isin(seq, mask_id_tensor).long()
                          if ancestral_pred_masked else None)
-            idx, _ = predict(seq, t_hi, pred_mask)          # x0 prediction
+            # mistake-sim re-noising restructures sequences (insertion/deletion
+            # of whole notes), leaving PAD tails -- recompute attention from the
+            # current tokens. For the other kernels seq never contains PAD, so
+            # this is identically the all-ones mask.
+            cur_attn = (seq != tokenizer.PAD_ID).float()
+            idx, _ = predict(seq, t_hi, pred_mask, cur_attn)  # x0 prediction
+            if ancestral_compact_nul:
+                # drop notes the model predicts as NUL ("shouldn't exist") so the
+                # sequence is clean note tuples again -- required by the mistake
+                # kernel's input contract, and the desired final output format.
+                idx = _compact_nul_notes(idx)
             if step == steps - 1:
                 seq = idx                                   # clean output
             else:
                 t_lo = t_start * (1.0 - (step + 1) / steps)
                 # re-noise the x0 prediction to the next lower level via the model's
-                # own forward kernel (same level for all 4 categories).
-                t_vec = [t_lo, t_lo, t_lo, t_lo]            # [pitch, vel, dur, time_shift]
+                # own forward kernel (same level for every conditioning dim).
+                t_vec = [t_lo] * model.corrupt_dims
                 seq = renoise_fn(idx, attn, t_vec)
         return seq
     if sampler == 'confidence':
@@ -286,6 +329,28 @@ def _detect_kernel(corruption_label: str, match_arg: str):
             'init': 'masked',
             'pred_masked': True,
         }
+    # Mistake-sim kernel: re-noises an x0 prediction by inserting/deleting whole
+    # mistake notes and substituting token values (6 t_val dims: 4 per-category
+    # substitution levels + insertion rate + deletion rate, all annealed
+    # together). The corruptor computes its own attention from the prediction's
+    # PAD structure (compaction leaves PAD tails). 'compact_nul' makes the
+    # sampler strip NUL-pitch notes from each x0 prediction first -- the
+    # kernel's input contract is contiguous real-note tuples + PAD tail.
+    if corruption_label.startswith("MistakeSimCorruptionV1"):
+        detected = (corruption_label[len("MistakeSimCorruptionV1_"):]
+                    if corruption_label.startswith("MistakeSimCorruptionV1_") else None)
+        # optional H-matched substitution schedule (mask/uniform), mirroring D3PM;
+        # applies to the 4 substitution dims only -- insertion/deletion rates
+        # are raw probabilities with no entropy schedule.
+        match = detected if match_arg == 'auto' else (None if match_arg == 'none' else match_arg)
+        return {
+            'renoise_fn': lambda idx, attn, tv: msc.MistakeSimCorruptionV1(
+                idx, (idx != tokenizer.PAD_ID).float(), match=match, t_val=tv)[1],
+            't_start': 1.0,
+            'tag': f"ancestral-mistake-{match or 'linear'}",
+            'desc': f"MistakeSim(V1, match={match or 'linear'})",
+            'compact_nul': True,
+        }
     return None
 
 
@@ -381,7 +446,7 @@ def main() -> None:
         raise SystemExit(
             f"--sampler ancestral re-noises via the model's OWN forward kernel, but the "
             f"checkpoint dir '{corruption_label}' has no registered kernel "
-            f"(known: D3PM / DiscreteGaussian / dense D1,D2 / Uniform / Masking). "
+            f"(known: D3PM / DiscreteGaussian / dense D1,D2 / Uniform / Masking / MistakeSim). "
             f"Pass --sampler {{confidence,resample}} explicitly.")
 
     renoise_fn = kernel['renoise_fn'] if kernel else None
@@ -405,7 +470,14 @@ def main() -> None:
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f">> Device: {device}")
 
-    cfg = model_lib.PRESETS[args.model_size]
+    # corrupt_dims must match the width the checkpoint was trained with; it is
+    # derived from the detected kernel's corruptor (each declares its width via
+    # the corruption_dimensions attribute -- see train.py). No kernel -> the
+    # 4-dim per-category default. `replace` copies the shared preset.
+    n_corrupt_dims = (msc.MistakeSimCorruptionV1.corruption_dimensions
+                      if corruption_label.startswith("MistakeSimCorruptionV1") else 4)
+    cfg = dataclasses.replace(model_lib.PRESETS[args.model_size],
+                              corrupt_dims=n_corrupt_dims)
     model = model_lib.DIT(SimpleNamespace(model=cfg), tokenizer.VOCAB_SIZE)
     model.load_state_dict(torch.load(args.checkpoint, map_location=device))
     model = model.to(device).eval()
@@ -434,6 +506,7 @@ def main() -> None:
             temperature=args.temperature, num_samples=args.num_samples, seq_len=seq_len,
             renoise_fn=renoise_fn, t_start=t_start,
             ancestral_pred_masked=(kernel.get('pred_masked', False) if kernel else False),
+            ancestral_compact_nul=(kernel.get('compact_nul', False) if kernel else False),
         )
 
         # ------------------------------------------------------------------
@@ -442,6 +515,9 @@ def main() -> None:
         for b in range(args.num_samples):
             tokens = tokenizer.decode(seq[b].tolist())
             lines = [' '.join(tokens[i:i + 4]) for i in range(0, len(tokens), 4)]
+            # Drop PAD-tuple lines (mistake-sim compaction leaves a PAD tail;
+            # the other kernels never emit PAD, so this is a no-op for them).
+            lines = [ln for ln in lines if not ln.startswith(tokenizer.PAD_TOKEN)]
             text = '\n'.join(lines) + '\n'
             tag = kernel['tag'] if sampler == 'ancestral' else f"{sequence_type}_{sampler}"
             out_name = f"gen_{tag}_{args.steps}steps_{uuid.uuid4().hex[:8]}.txt"

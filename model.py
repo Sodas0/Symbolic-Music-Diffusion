@@ -86,7 +86,7 @@ def build_category_table(vocab_size: int) -> torch.Tensor:
   are the source of truth for the partitioning.
   """
   categories = torch.zeros(vocab_size, dtype=torch.long)
-  categories[tokenizer.MISTAKE_ID] = 1 # NUL values are pitch values
+  categories[tokenizer.MISTAKE_ID] = 1 # NUL values are pitch values, this allows them to be predicted for pitch and nothing else, which is what we want.
   categories[tokenizer.PITCH_IDS_START      : tokenizer.VELOCITY_IDS_START  ] = 1
   categories[tokenizer.VELOCITY_IDS_START   : tokenizer.DURATION_IDS_START  ] = 2
   categories[tokenizer.DURATION_IDS_START   : tokenizer.TIME_SHIFT_IDS_START] = 3
@@ -460,6 +460,8 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
   def forward(self, indices, sigma, attention_mask, prediction_mask = None):
     x = self.vocab_embed(indices)
     B = sigma.shape[0]
+    if sigma.shape[1] != self.corrupt_dims:
+      raise ValueError("sigma is the wrong shape")
     sigma = sigma.reshape(B, self.corrupt_dims)                            # [B, corrupt_dims]
     # prepend a zero PAD slot internally so callers don't have to construct one.
     # Caller-facing sigma stays [B, corrupt_dims]; PAD-position conditioning is silu(TE(0)).
@@ -477,6 +479,11 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
     batch_idx = torch.arange(B, device=indices.device).unsqueeze(-1)       # [B, 1]
     # Grab the correct c_embedding for each position's catagory to get the right embedding for each position in the sequence.
     c = c_per_cat[batch_idx, cats]                                         # [B, S, cond_dim]
+
+    n_token_cats = int(self.id_categories.max())          # 4
+    if self.corrupt_dims > n_token_cats:                  # no-op for the 4-dim corruptors
+        extra = c_per_cat[:, n_token_cats + 1:].sum(dim=1, keepdim=True)  # [B, 1, cond] insert+delete slots
+        c = c + extra * (cats > 0).unsqueeze(-1)          # add to every non-PAD position
 
     rotary_cos_sin = self.rotary_emb(x)
 

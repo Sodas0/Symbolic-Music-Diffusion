@@ -1,6 +1,6 @@
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,6 +12,7 @@ import tokenizer
 import dataloader
 import corruptors
 import gaussian_corruptors
+import mistake_sim_corruptors
 
 try:
   import wandb
@@ -73,7 +74,6 @@ def _corruptor_run_label(train_config):
   if train_config.corruptor_sub_variant is not None:
     parts.append(train_config.corruptor_sub_variant)
   return "_".join(parts)
-
 
 def main(train_config, model_config, model_size):
   device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -321,6 +321,7 @@ _CORRUPTORS = {
   'D3PMGaussianCorruption':       gaussian_corruptors.D3PMGaussianCorruption,
   'MaskingCorruption':            corruptors.MaskingCorruption,
   'UniformCorruption':            corruptors.UniformCorruption,
+  'MistakeSimCorruptionV1':       mistake_sim_corruptors.MistakeSimCorruptionV1,
 }
 
 if __name__ == '__main__':
@@ -369,5 +370,11 @@ if __name__ == '__main__':
   if args.no_wandb:
     USE_WANDB = False
 
-  model_config = model_lib.PRESETS[args.model_size]
+  # corrupt_dims comes from the corruptor itself: each corruptor declares how
+  # many t_val dimensions it conditions on via its `corruption_dimensions`
+  # attribute (4 for the per-category kernels, 6 for mistake-sim, which adds
+  # insertion/deletion rates). `replace` returns a copy so the shared PRESETS
+  # entry is never mutated.
+  model_config = replace(model_lib.PRESETS[args.model_size],
+                         corrupt_dims=train_config.corruptor.corruption_dimensions)
   main(train_config, model_config, args.model_size)

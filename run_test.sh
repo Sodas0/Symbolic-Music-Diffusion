@@ -25,7 +25,12 @@
 # ----------------------------------------------------------------------------
 # EDIT THESE:
 # ----------------------------------------------------------------------------
-# Checkpoint to evaluate (paste the path here):
+# Checkpoint to evaluate (paste the path here). Recognized corruptor labels
+# include the gaussian/mask/uniform kernels and the mistake-sim corruptor with
+# its entropy-matched substitution variants, e.g.:
+#   saved_models/tiny/MistakeSimCorruptionV1/<ckpt>.pt          (linear subs)
+#   saved_models/tiny/MistakeSimCorruptionV1_mask/<ckpt>.pt     (subs H-matched to masking)
+#   saved_models/tiny/MistakeSimCorruptionV1_uniform/<ckpt>.pt  (subs H-matched to uniform)
 CKPT="saved_models/tiny/D3PMGaussianCorruption/DIT_epoch=61_val=3.2756.pt"
 
 # Optional extra flags passed straight to test.py (leave empty for defaults):

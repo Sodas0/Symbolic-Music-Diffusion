@@ -112,6 +112,9 @@ def OGDiscreteGaussianCorruption(batch, attention_masks, t_val=None):
     #                     Same [0, 1) convention as the dense / D3PM / uniform corruptors.
     return batch, corrupt_batch, None, time_step
 
+# number of t_val dimensions this corruptor conditions on; read into
+# ModelConfig.corrupt_dims by the train/test scripts
+OGDiscreteGaussianCorruption.corruption_dimensions = 4
 
 
 def solve_std(t):
@@ -350,6 +353,8 @@ def GaussianCorruptionDenseBase(batch, attention_masks, variant = "D1", match = 
     #   - time_step:      per-(sample, category) rate sampled uniformly in [0, 1),
     #                     used to derive σ via solve_std; this is the t the model conditions on
     return batch, corrupt_batch, None, time_step
+
+GaussianCorruptionDenseBase.corruption_dimensions = 4
 
 
 # ---------------------------------------------------------------------------
@@ -647,6 +652,8 @@ def D3PMGaussianCorruption(batch, attention_masks, match=None, t_val=None):
         corrupt_batch[bsel, ssel] = lo + samp_local # add back lo to get tokens back in original full-vocab range.
 
     return batch, corrupt_batch, None, t_vals
+
+D3PMGaussianCorruption.corruption_dimensions = 4
 
 
 def print_d3pm_transition_matrices(t_from, t_to, kind="raw", category=0,

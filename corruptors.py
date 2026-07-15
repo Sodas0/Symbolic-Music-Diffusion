@@ -98,6 +98,10 @@ def MaskingCorruption(batch, attention_masks, t_val=None):
     # target, so it returns the input unchanged as the first element.
     return batch, corrupt_batch, corruption_mask, corruption_amounts
 
+# number of t_val dimensions this corruptor conditions on; read into
+# ModelConfig.corrupt_dims by the train/test scripts
+MaskingCorruption.corruption_dimensions = 4
+
 def UniformCorruption(batch, attention_masks, t_val=None):
     # Replaces tokens with a uniformly random token from the same attribute category
     # (pitch stays pitch, velocity stays velocity, etc.) rather than the full vocab.
@@ -162,6 +166,8 @@ def UniformCorruption(batch, attention_masks, t_val=None):
     # target, so it returns the input unchanged as the first element. The None
     # fills the prediction_mask slot -- every position is scored.
     return batch, corrupt_batch, None, corruption_amounts
+
+UniformCorruption.corruption_dimensions = 4
 
 
 def HarmonyCorruption(batch):

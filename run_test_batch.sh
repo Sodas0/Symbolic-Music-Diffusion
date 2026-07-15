@@ -26,7 +26,12 @@
 # ----------------------------------------------------------------------------
 # EDIT THESE:
 # ----------------------------------------------------------------------------
-# Checkpoints to evaluate, one path per line (order = run order):
+# Checkpoints to evaluate, one path per line (order = run order).
+# Mistake-sim checkpoints are supported too, incl. the entropy-matched
+# substitution variants -- uncomment / paste their paths once trained:
+#     "saved_models/tiny/MistakeSimCorruptionV1/<ckpt>.pt"          (linear subs)
+#     "saved_models/tiny/MistakeSimCorruptionV1_mask/<ckpt>.pt"     (subs H-matched to masking)
+#     "saved_models/tiny/MistakeSimCorruptionV1_uniform/<ckpt>.pt"  (subs H-matched to uniform)
 CKPTS=(
     "saved_models/tiny/D3PMGaussianCorruption/DIT_epoch=61_val=3.2756.pt"
     "saved_models/tiny/D3PMGaussianCorruption_mask/DIT_epoch=55_val=1.5371.pt"

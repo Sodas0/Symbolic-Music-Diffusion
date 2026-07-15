@@ -34,8 +34,12 @@ def make_batch(B, N, S, seed=None, shift_tok=None):
     return batch
 
 
-def unit_call(batch, t_pitch, ins_share=1.0, seed=None):
-    """Call _apply_insertion_mistakes directly with controlled knobs."""
+def unit_call(batch, t_ins, seed=None):
+    """Call _apply_insertion_mistakes directly with a controlled insertion rate.
+
+    t_vals layout is [pitch-sub, vel, dur, shift, insert, delete]; the insertion
+    function only reads col 4, so the other dims are zeroed.
+    """
     if seed is not None:
         torch.manual_seed(seed)
     B, S = batch.shape
@@ -43,9 +47,9 @@ def unit_call(batch, t_pitch, ins_share=1.0, seed=None):
     category_maxs = torch.tensor(MAXS)
     cat_idx = (torch.bucketize(batch, category_starts, right=True) - 1).clamp_(min=0)
     valid = (batch != PAD) & (batch >= category_starts[cat_idx]) & (batch <= category_maxs[cat_idx])
-    t_vals = torch.full((B, 4), float(t_pitch))
-    props = torch.tensor([[ins_share, (1 - ins_share) / 2, (1 - ins_share) / 2]]).expand(B, 3)
-    return msc._apply_insertion_mistakes(batch.clone(), valid, cat_idx, t_vals, props)
+    t_vals = torch.zeros(B, 6)
+    t_vals[:, 4] = float(t_ins)
+    return msc._apply_insertion_mistakes(batch.clone(), valid, cat_idx, t_vals)
 
 
 def walk_groups(orig_row, y_row, x_row, N):
@@ -82,7 +86,7 @@ print("=" * 78)
 demo = make_batch(2, 8, 48, seed=7)
 torch.manual_seed(7)
 y, x, cm, tv = msc.MistakeSimCorruptionV1(demo.clone(), (demo != PAD).float(),
-                                          t_val=[0.7, 0.2, 0.2, 0.2])
+                                          t_val=[0.3, 0.2, 0.2, 0.2, 0.4, 0.2])  # [sub-p, vel, dur, shift, ins, del]
 print("\nrow 0, slot view ([pitch vel dur shift] per line; * = inserted, cm = corruption_mask):")
 L = int((y[0] != PAD).sum())
 for s in range(L // 4):
@@ -104,7 +108,7 @@ print("[stage 0] t=0 identity")
 base = make_batch(B, N, S, seed=1)
 attn = (base != PAD).float()
 torch.manual_seed(11)
-y, x, cm, tv = msc.MistakeSimCorruptionV1(base.clone(), attn, t_val=[0.0, 0.0, 0.0, 0.0])
+y, x, cm, tv = msc.MistakeSimCorruptionV1(base.clone(), attn, t_val=[0.0] * 6)
 assert torch.equal(y, base), "t=0 target must equal input"
 assert torch.equal(x, base), "t=0 corrupt must equal input"
 assert (cm == 1).all(), "t=0: nothing inserted, mask all ones"
@@ -119,12 +123,12 @@ base_big = make_batch(B, N, S_BIG, seed=1)
 for t in (0.25, 0.5):
     counts = []
     for trial in range(40):
-        yb, xb, vb, cb, mb = unit_call(base_big, t_pitch=t, ins_share=1.0, seed=100 + trial)
-        counts.append(int((yb == NUL).sum(dtype=torch.long)) // 2)  # NUL pitch+shift per note
+        yb, xb, vb, cb, mb = unit_call(base_big, t_ins=t, seed=100 + trial)
+        counts.append(int((yb == NUL).sum(dtype=torch.long)))  # mode "0": one NUL (the pitch) per inserted note
     mean = statistics.mean(counts) / B
     expect = N * t
     assert abs(mean - expect) < 0.15 * expect, (t, mean, expect)
-assert unit_call(base, t_pitch=0.0, seed=5)[0].eq(base).all(), "t=0 -> no insertions"
+assert unit_call(base, t_ins=0.0, seed=5)[0].eq(base).all(), "t=0 -> no insertions"
 half_big = make_batch(B, 45, S_BIG, seed=2)  # half as many notes -> half the insertions
 c_full = statistics.mean(int((unit_call(base_big, 0.5, seed=200 + i)[0] == NUL).sum()) for i in range(30))
 c_half = statistics.mean(int((unit_call(half_big, 0.5, seed=200 + i)[0] == NUL).sum()) for i in range(30))
@@ -135,7 +139,7 @@ ok(f"E[n_ins] ~ N*t (checked t=0.25, 0.5, untruncated); halving N halves inserti
 print("[stage 3] mistake slot placement")
 slot_counts = torch.zeros(100)
 for trial in range(150):
-    yb, *_ = unit_call(base, t_pitch=0.3, seed=300 + trial)
+    yb, *_ = unit_call(base, t_ins=0.3, seed=300 + trial)
     for b in range(B):
         L = int((yb[b] != PAD).sum())
         slots = yb[b, :L].reshape(-1, 4)
@@ -148,7 +152,7 @@ ok(f"placement ~uniform over slots (min {int(u.min())} / mean {u.mean():.0f} / m
 # --- stages 4-5: rebuild, padding drop, truncation ---------------------------
 print("[stages 4-5] sequence rebuild")
 for trial in range(20):
-    yb, xb, vb, cb, mb = unit_call(base, t_pitch=0.6, seed=400 + trial)
+    yb, xb, vb, cb, mb = unit_call(base, t_ins=0.6, seed=400 + trial)
     for b in range(B):
         row = yb[b]; L = int((row != PAD).sum())
         assert L % 4 == 0 and (row[L:] == PAD).all(), "contiguous tuples + clean PAD tail"
@@ -159,7 +163,7 @@ for trial in range(20):
 ok("kept notes pristine & ordered; PAD only in tail; tuples contiguous")
 
 full = make_batch(B, S // 4, S, seed=3)          # zero buffer -> every insertion truncates
-yb, xb, vb, cb, mb = unit_call(full, t_pitch=0.5, seed=42)
+yb, xb, vb, cb, mb = unit_call(full, t_ins=0.5, seed=42)
 assert yb.shape == (B, S) and ((yb != PAD).sum(1) == S).all()
 n_nul = int((yb[0] == NUL).sum()) // 2
 kept0 = yb[0].reshape(-1, 4)[yb[0].reshape(-1, 4)[:, 0] != NUL]
@@ -167,16 +171,16 @@ assert torch.equal(kept0, full[0].reshape(-1, 4)[:kept0.shape[0]])
 ok(f"full-length rows truncate correctly (row0 lost {n_nul} notes off the right)")
 
 empty = torch.full((2, S), PAD, dtype=torch.long)
-yb, xb, vb, cb, mb = unit_call(empty, t_pitch=0.9, seed=43)
+yb, xb, vb, cb, mb = unit_call(empty, t_ins=0.9, seed=43)
 assert (yb == PAD).all() and (xb == PAD).all() and (vb == 0).all()
 mixed = base.clone(); mixed[0] = PAD
-yb, xb, vb, cb, mb = unit_call(mixed, t_pitch=0.7, seed=44)
+yb, xb, vb, cb, mb = unit_call(mixed, t_ins=0.7, seed=44)
 assert (yb[0] == PAD).all() and int((yb[1:] == NUL).sum()) > 0
 ok("edge cases: all-PAD batch and mixed all-PAD row are no-ops for that row")
 
 # --- stage 6: masks -----------------------------------------------------------
 print("[stage 6] corruption_mask / valid semantics")
-yb, xb, vb, cb, mb = unit_call(base, t_pitch=0.6, seed=500)
+yb, xb, vb, cb, mb = unit_call(base, t_ins=0.6, seed=500)
 off = torch.arange(S) % 4
 ins_pitch = (yb == NUL) & (off == 0)
 b_i, s_i = ins_pitch.nonzero(as_tuple=True)
@@ -201,11 +205,12 @@ ok("vel/dur in range and IDENTICAL between target and corrupt (copy-through)")
 
 # --- stage 8: time-shifts -------------------------------------------------------
 print("[stage 8] inserted time-shifts")
-assert (yb[b_i, s_i + 3] == NUL).all(), "target inserted shift stays NUL"
+assert (yb[b_i, s_i + 3] == STARTS[3]).all(), \
+    "timeshift_mode='0' (default): target inserted shift = 0-second bin"
 assert (xb[b_i, s_i + 3] >= STARTS[3]).all() and (xb[b_i, s_i + 3] <= MAXS[3]).all()
 n_groups = n_lead = 0
 for trial in range(15):
-    yb2, xb2, *_ = unit_call(base, t_pitch=0.7, seed=800 + trial)
+    yb2, xb2, *_ = unit_call(base, t_ins=0.7, seed=800 + trial)
     for b in range(B):
         L = int((yb2[b] != PAD).sum())
         first = yb2[b, :L].reshape(-1, 4)
@@ -225,7 +230,7 @@ ok(f"group totals preserved on corrupt side ({n_groups} split groups; {n_lead} l
 
 tiny = make_batch(B, N, S, seed=4, shift_tok=STARTS[3] + 1)  # every shift = 0.02s
 for trial in range(10):
-    yb2, xb2, *_ = unit_call(tiny, t_pitch=0.8, seed=900 + trial)
+    yb2, xb2, *_ = unit_call(tiny, t_ins=0.8, seed=900 + trial)
     for b in range(B):
         for D, grp in walk_groups(tiny[b], yb2[b], xb2[b], N):
             if len(grp) > 1:
@@ -249,7 +254,7 @@ ok("target pitch NUL; corrupt pitch uniform real (pre-deletion)")
 # --- integration: deletions ------------------------------------------------------
 print("[integration] deletions")
 torch.manual_seed(21)
-y, x, cm, tv = msc.MistakeSimCorruptionV1(base.clone(), attn, t_val=[0.8, 0.0, 0.0, 0.0])
+y, x, cm, tv = msc.MistakeSimCorruptionV1(base.clone(), attn, t_val=[0.0, 0.0, 0.0, 0.0, 0.4, 0.5])  # insertions + deletions only
 off = torch.arange(S) % 4
 deleted_real = (x == NUL) & (y != NUL) & (off == 0)
 deleted_ins = (x == NUL) & (y == NUL) & (off == 0)
@@ -265,7 +270,7 @@ print("[integration] substitutions")
 mean_disp = []
 for tv_sub in (0.1, 0.5, 0.9):
     torch.manual_seed(31)
-    y, x, cm, _ = msc.MistakeSimCorruptionV1(base.clone(), attn, t_val=[0.0, tv_sub, tv_sub, tv_sub])
+    y, x, cm, _ = msc.MistakeSimCorruptionV1(base.clone(), attn, t_val=[0.0, tv_sub, tv_sub, tv_sub, 0.0, 0.0])
     assert torch.equal(y, base), "pitch t=0: target untouched"
     assert torch.equal(x[:, 0::4], base[:, 0::4]), "pitch t=0: no pitch corruption at all"
     m = (y != PAD) & (torch.arange(S) % 4 != 0)
@@ -306,7 +311,7 @@ import os
 if os.path.exists(msc._UNIFORM_PRIORS_DEFAULT_PATH):
     for match in ("mask", "uniform"):
         torch.manual_seed(88)
-        y, x, cm, tv2 = msc.MistakeSimCorruptionV1(base.clone(), attn, match=match, t_val=[0.5] * 4)
+        y, x, cm, tv2 = msc.MistakeSimCorruptionV1(base.clone(), attn, match=match, t_val=[0.5] * 6)
         assert y.shape == x.shape == (B, S)
     ok("match='mask' and match='uniform' run cleanly")
 else:

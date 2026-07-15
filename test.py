@@ -12,6 +12,7 @@ token attribute's numeric meaning:
 
 import argparse
 import csv
+import dataclasses
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ import tokenizer
 import dataloader
 import corruptors
 import gaussian_corruptors as gc
+import mistake_sim_corruptors
 
 try:
     import wandb
@@ -43,6 +45,7 @@ _CORRUPTORS = {
     'D3PMGaussianCorruption':       gc.D3PMGaussianCorruption,
     'MaskingCorruption':            corruptors.MaskingCorruption,
     'UniformCorruption':            corruptors.UniformCorruption,
+    'MistakeSimCorruptionV1':       mistake_sim_corruptors.MistakeSimCorruptionV1,
 }
 
 
@@ -84,6 +87,12 @@ def _detect_corruptor(corruption_label: str):
         return (corruptors.MaskingCorruption, None, None)
     if corruption_label == "UniformCorruption":
         return (corruptors.UniformCorruption, None, None)
+    # Mistake-sim: optional sub-variant (mask/uniform) H-matches the four
+    # substitution kernels (dims 0-3); insertion/deletion rates are unaffected.
+    if corruption_label.startswith("MistakeSimCorruptionV1"):
+        sub = (corruption_label[len("MistakeSimCorruptionV1_"):]
+               if corruption_label.startswith("MistakeSimCorruptionV1_") else None)
+        return (mistake_sim_corruptors.MistakeSimCorruptionV1, None, sub)
     return None
 
 
@@ -574,8 +583,8 @@ def main() -> None:
         help='DIT preset size - must match the checkpoint (default: tiny)',
     )
     parser.add_argument(
-        '--test_dir', type=str, default='./data/textro/test',
-        help='Directory of test .txt token files (default: ./data/textro/test)',
+        '--test_dir', type=str, default="./data/aria-packed/test.npy",
+        help='Directory of test .txt token files (default: ./data/aria-packed/train.npy)',
     )
     parser.add_argument('--batch_size',  type=int, default=32)
     parser.add_argument('--num_workers', type=int, default=2)
@@ -683,7 +692,13 @@ def main() -> None:
         )
         print(f">> wandb: {wandb.run.url}")
 
-    model_config = model_lib.PRESETS[args.model_size]
+    # corrupt_dims comes from the resolved corruptor's declared width (see the
+    # corruption_dimensions attribute on each corruptor). `replace` copies the
+    # preset instead of mutating the shared entry. This must match the width
+    # the checkpoint was trained with -- guaranteed when the corruptor is
+    # auto-detected from the checkpoint directory.
+    model_config = dataclasses.replace(model_lib.PRESETS[args.model_size],
+                                       corrupt_dims=corruptor.corruption_dimensions)
     dit = model_lib.DIT(SimpleNamespace(model=model_config), tokenizer.VOCAB_SIZE)
     dit.load_state_dict(torch.load(args.checkpoint, map_location=device))
     dit = dit.to(device)

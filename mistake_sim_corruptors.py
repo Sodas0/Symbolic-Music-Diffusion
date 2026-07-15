@@ -230,7 +230,7 @@ def sec_to_timeshift_token(sec):
     return tokenizer.TIME_SHIFT_IDS_START + 1 + idx
 
 
-def _apply_insertion_mistakes(batch, valid, cat_idx, t_vals, method_proportions):
+def _apply_insertion_mistakes(batch, valid, cat_idx, t_vals, timeshift_mode="0"):
     """Insert whole mistake notes at random note slots, rebuilding the batch.
 
     Assumes each sequence is contiguous [pitch, vel, dur, shift] tuples starting
@@ -262,11 +262,11 @@ def _apply_insertion_mistakes(batch, valid, cat_idx, t_vals, method_proportions)
     starts, maxs = _d3pm_category_bounds()
 
     # 1. Determine how many insertions each sequence gets: one coin flip per
-    #    valid pitch token, at P = pitch t_val * insertion share, so the
-    #    count scales with the valid (non-buffer) sequence length.
+    #    valid pitch token, at P = the insertion-rate t_val, so the count
+    #    scales with the valid (non-buffer) sequence length.
     sel = valid & (cat_idx == 0)
     insert_rng = torch.rand(B, S, device=dev)
-    insert_thresh = (t_vals[:, 0] * method_proportions[:, 0]).unsqueeze(1)   # [B, 1]; col 0 = inserts
+    insert_thresh = (t_vals[:, 4]).unsqueeze(1)   # [B, 1]; col 4 = insertion rate
     n_ins = (sel & (insert_rng < insert_thresh)).sum(1)                      # [B] insertions per sequence
 
     # 2. Reserve space for originals + insertions, EXCLUDING the buffer/PAD
@@ -337,6 +337,10 @@ def _apply_insertion_mistakes(batch, valid, cat_idx, t_vals, method_proportions)
     #    written to ONE of the two copies -- shifts (step 8) and pitches
     #    (step 9) go to corrupt_batch only; the target keeps NUL there.
     corrupt_batch = batch.clone()
+
+    if timeshift_mode == "0": # Make mistakes have a target time-shift value of 0 (note: the corrupted time-shifts are distributed different to avoid hinting to the model about which notes are insertions based on time-shift = 0)
+        m = is_null & (off == 3)
+        batch[m] = starts[3]
 
     # 8. Inserted time-shifts, at note-slot granularity (slot s = tokens
     #    4s..4s+3, so slot pitch = batch[:, 0::4], slot shift = batch[:, 3::4]).
@@ -448,7 +452,7 @@ def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None):
     category_starts = torch.tensor(starts, device=batch.device)
     category_maxs = torch.tensor(maxs, device=batch.device)
     Ks = [m - s + 1 for s, m in zip(starts, maxs)]
-    ncat = category_starts.numel()
+    ncat = category_starts.numel() + 2 # +2 for insertions and deletions
 
     cat_idx = (torch.bucketize(batch, category_starts, right=True) - 1).clamp_(min=0)
     min_bounds = category_starts[cat_idx]
@@ -459,23 +463,19 @@ def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None):
     #    sample t ~ U(0,1) when training. This is schedule-agnostic -- `match` only
     #    affects how t maps to a timestep in step 2.
     if t_val is not None:
-        # per-category levels [4]/[1,4] (broadcast over the batch); scalar also ok.
+        # per-dimension levels [6]/[1,6]: [pitch-sub, vel, dur, shift, insert, delete]
+        # (broadcast over the batch); scalar also ok.
         t_vals = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
         t_vals = t_vals.reshape(1, -1).expand(B, ncat).contiguous()
     else:
         t_vals = torch.rand(B, ncat, device=batch.device)
-    
-    # 1.5. get the proportion of pitch corruption that will come from each of 
-    # insertions, deletions, and substitutions for each item in the batch
-    method_values= torch.rand(B, 3, device=batch.device) # 3 = inserts, deletes, subs
-    method_proportions = torch.softmax(method_values, 1)
 
     # 2. Map t_vals -> diffusion timestep `step` per the schedule.
     if match is None:
         step = (t_vals * (_D3PM_T - 1)).round().long().clamp_(0, _D3PM_T - 1)
     else:
-        step = torch.empty_like(t_vals, dtype=torch.long)
-        for c in range(ncat):
+        step = torch.zeros_like(t_vals, dtype=torch.long)  # cols 4-5 (insert/delete rates) have no kernel timestep; they stay 0 and are never read
+        for c in range(ncat-2): # -2 because we can't entropy match the insertions and deletions
             lut = _solve_d3pm_timestep(match, c, batch.device)        # [n_tval] timesteps in {0..T-1}
             n_tval = lut.numel()
             idx = (t_vals[:, c] * (n_tval - 1)).round().long().clamp_(0, n_tval - 1)
@@ -487,14 +487,14 @@ def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None):
     # (see _apply_insertion_mistakes for the step-by-step). Everything the
     # sections below index against comes back re-aligned.
     batch, corrupt_batch, valid, cat_idx, corruption_mask = _apply_insertion_mistakes(
-        batch, valid, cat_idx, t_vals, method_proportions)
+        batch, valid, cat_idx, t_vals)
 
     # Deletions
     sel = valid & (cat_idx == 0) # applys only to the pitch catagory
     # u ~ U(0,1) at every position; AND-ing with `sel` below means only valid pitch
-    # positions can ever qualify for deletion. P(delete) = pitch t_val * delete share.
+    # positions can ever qualify for deletion. P(delete) = the deletion-rate t_val.
     delete_rng = torch.rand(B, batch.shape[1], device=batch.device)
-    delete_thresh = (t_vals[:, 0] * method_proportions[:, 1]).unsqueeze(1)  # [B, 1]; col 1 = deletes
+    delete_thresh = (t_vals[:, 5]).unsqueeze(1)  # [B, 1]; col 5 = deletion rate
     delete_positions = sel & (delete_rng < delete_thresh)
     b_del_pos, s_del_pos = delete_positions.nonzero(as_tuple=True)
     corrupt_batch[b_del_pos, s_del_pos] = tokenizer.MISTAKE_ID
@@ -521,4 +521,9 @@ def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None):
         corrupt_batch[bsel, ssel] = lo + samp_local # add back lo to get tokens back in original full-vocab range.
 
     return batch, corrupt_batch, corruption_mask, t_vals
+
+# number of t_val dimensions this corruptor conditions on: the 4 per-category
+# substitution levels + the insertion rate (col 4) + the deletion rate (col 5).
+# Read into ModelConfig.corrupt_dims by the train/test scripts.
+MistakeSimCorruptionV1.corruption_dimensions = 6
 
