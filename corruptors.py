@@ -76,11 +76,15 @@ def MaskingCorruption(batch, attention_masks, t_val=None):
     # Per-(sample, category) corruption probability in [0, 1). Doubles as the
     # t_val passed to the model for conditioning. t_val=None samples it (training);
     # a given t_val (per-category [4] or [1,4], broadcast over the batch; scalar also
-    # accepted) corrupts at those fixed levels (sampler / re-noise use).
+    # accepted) corrupts at those fixed levels (sampler / re-noise use). A [B, 4]
+    # tensor gives per-SAMPLE levels (test_with_resample.py).
     if t_val is not None:
         corruption_amounts = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
-        corruption_amounts = corruption_amounts.reshape(1, -1).expand(
-            batch_size, category_starts.numel()).contiguous()
+        if corruption_amounts.dim() == 2 and corruption_amounts.shape == (batch_size, category_starts.numel()):
+            corruption_amounts = corruption_amounts.contiguous()
+        else:
+            corruption_amounts = corruption_amounts.reshape(1, -1).expand(
+                batch_size, category_starts.numel()).contiguous()
     else:
         corruption_amounts = torch.rand(
             batch_size, category_starts.numel(), device=batch.device,
@@ -138,11 +142,15 @@ def UniformCorruption(batch, attention_masks, t_val=None):
     # % of each sequence to be replaced with new tokens (broken down futher by token
     # catagory). t_val=None samples it (training); a given t_val (per-category [4] or
     # [1,4], broadcast over the batch; scalar also accepted) corrupts at those fixed
-    # levels (used by the uniform reverse/ancestral sampler to re-noise).
+    # levels (used by the uniform reverse/ancestral sampler to re-noise). A [B, 4]
+    # tensor gives per-SAMPLE levels (test_with_resample.py).
     if t_val is not None:
         corruption_amounts = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
-        corruption_amounts = corruption_amounts.reshape(1, -1).expand(
-            batch_size, category_starts.numel()).contiguous()
+        if corruption_amounts.dim() == 2 and corruption_amounts.shape == (batch_size, category_starts.numel()):
+            corruption_amounts = corruption_amounts.contiguous()
+        else:
+            corruption_amounts = corruption_amounts.reshape(1, -1).expand(
+                batch_size, category_starts.numel()).contiguous()
     else:
         corruption_amounts = torch.rand(
             batch_size, category_starts.numel(), device=batch.device,

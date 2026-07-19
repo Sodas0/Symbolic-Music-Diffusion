@@ -230,6 +230,76 @@ def sec_to_timeshift_token(sec):
     return tokenizer.TIME_SHIFT_IDS_START + 1 + idx
 
 
+def clean_insertions(seq, preserve_timing=True):
+    """Remove inserted (NUL-pitch) notes from note-aligned sequences.
+
+    seq: LongTensor [B, S] (S divisible by 4) of [pitch, vel, dur, shift]
+    4-token note tuples with any PAD confined to the tail. NUL-pitch notes are
+    the model's "this note should not exist" markers (insertion detections);
+    this strips them so the sequence is clean real-note tuples + PAD again --
+    the mistake corruptor's input contract, and the desired output format.
+
+    preserve_timing=True:  each removed note's time-shift (in seconds) is
+        accumulated into the closest previous real note's shift, so the total
+        timing of the sequence is preserved up to bin re-quantization (the
+        combined shift snaps to the nearest TIME_BINS value; totals above the
+        20 s top bin clamp to it). Leading NUL notes have no previous real
+        note to donate to, so their shift is dropped -- consistent with how
+        insertion created it (a leading mistake's shift is fabricated noise,
+        not borrowed from a real note).
+    preserve_timing=False: removed notes' shifts are simply dropped
+        (the legacy _compact_nul_notes behavior; total timing shrinks).
+
+    Slots whose shift token is not a real time-shift id (PAD / mask / OOV)
+    contribute 0 seconds. Kept notes are left-shifted and the freed tail is
+    PAD-filled. Returns a new [B, S] LongTensor.
+    """
+    B, S = seq.shape
+    dev = seq.device
+    n_slots = S // 4
+    pitch = seq[:, 0::4]                                          # [B, n_slots]
+    shift_tok = seq[:, 3::4]                                      # [B, n_slots]
+    lo_s, hi_s = tokenizer.TIME_SHIFT_IDS_START + 1, tokenizer.VOCAB_SIZE - 1
+
+    nul = pitch == tokenizer.MISTAKE_ID
+    # keep everything that is neither a NUL note nor a PAD slot (mirrors the
+    # legacy compaction; malformed pitch tokens are kept rather than silently
+    # dropped, and can still absorb donated time below).
+    keep = ~nul & (pitch != tokenizer.PAD_ID)
+
+    new_shift_tok = shift_tok
+    if preserve_timing:
+        # seconds represented by each slot's shift token (0 for invalid tokens)
+        valid_shift = (shift_tok >= lo_s) & (shift_tok <= hi_s)
+        secs = torch.zeros(B, n_slots, dtype=torch.float32, device=dev)
+        if valid_shift.any():
+            secs[valid_shift] = timeshift_token_to_sec(shift_tok[valid_shift])
+
+        # index of the closest kept slot at-or-before each slot; -1 = none yet
+        slot_ids = torch.arange(n_slots, device=dev)
+        prev_keep = torch.cummax(torch.where(keep, slot_ids, -1), dim=1).values  # [B, n_slots]
+
+        # every non-leading NUL donates its seconds to its previous kept note
+        donor = nul & (prev_keep >= 0)
+        add = torch.zeros(B, n_slots, dtype=torch.float32, device=dev)
+        add.scatter_add_(1, prev_keep.clamp(min=0), secs * donor)  # non-donors add 0
+
+        upd = keep & (add > 0)
+        if upd.any():
+            new_shift_tok = shift_tok.clone()
+            new_shift_tok[upd] = sec_to_timeshift_token(secs[upd] + add[upd])
+
+    # compact: kept note j of row b moves to slot dest[b, j]
+    dest = keep.long().cumsum(1) - 1
+    out = torch.full_like(seq, tokenizer.PAD_ID)
+    b_idx, s_idx = keep.nonzero(as_tuple=True)
+    d = dest[b_idx, s_idx]
+    for off in range(3):
+        out[b_idx, 4 * d + off] = seq[b_idx, 4 * s_idx + off]
+    out[b_idx, 4 * d + 3] = new_shift_tok[b_idx, s_idx]
+    return out
+
+
 def _apply_insertion_mistakes(batch, valid, cat_idx, t_vals, timeshift_mode="0"):
     """Insert whole mistake notes at random note slots, rebuilding the batch.
 
@@ -464,9 +534,14 @@ def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None):
     #    affects how t maps to a timestep in step 2.
     if t_val is not None:
         # per-dimension levels [6]/[1,6]: [pitch-sub, vel, dur, shift, insert, delete]
-        # (broadcast over the batch); scalar also ok.
+        # (broadcast over the batch); scalar also ok. A [B, 6] tensor gives
+        # per-SAMPLE levels (used by test_with_resample.py, where each sample
+        # anneals from its own starting t).
         t_vals = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
-        t_vals = t_vals.reshape(1, -1).expand(B, ncat).contiguous()
+        if t_vals.dim() == 2 and t_vals.shape[0] == B and t_vals.shape[1] == ncat:
+            t_vals = t_vals.contiguous()
+        else:
+            t_vals = t_vals.reshape(1, -1).expand(B, ncat).contiguous()
     else:
         t_vals = torch.rand(B, ncat, device=batch.device)
 

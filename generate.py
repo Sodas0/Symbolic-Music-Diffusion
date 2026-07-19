@@ -91,28 +91,6 @@ _CORRUPTOR_OVERRIDES = {
 }
 
 
-def _compact_nul_notes(seq: torch.Tensor) -> torch.Tensor:
-    """Remove NUL-pitch notes from note-aligned sequences, left-shifting the
-    survivors and PAD-filling the freed tail.
-
-    The mistake-sim model marks "this note should not exist" by predicting NUL
-    at the pitch slot. The mistake corruptor (used as the ancestral re-noise
-    kernel) requires clean input -- contiguous real-note tuples followed only by
-    PAD -- so every x0 prediction is compacted before re-noising, and the final
-    prediction is compacted before saving.
-    """
-    B, S = seq.shape
-    pitch = seq[:, 0::4]                                          # [B, S/4] each slot's pitch token
-    keep = (pitch != tokenizer.MISTAKE_ID) & (pitch != tokenizer.PAD_ID)
-    dest = keep.long().cumsum(1) - 1                              # kept slot k moves to slot dest[k]
-    out = torch.full_like(seq, tokenizer.PAD_ID)
-    b_idx, s_idx = keep.nonzero(as_tuple=True)
-    d = dest[b_idx, s_idx]
-    for off in range(4):
-        out[b_idx, 4 * d + off] = seq[b_idx, 4 * s_idx + off]
-    return out
-
-
 def sample_tokens(logits: torch.Tensor, temperature: float):
     """Pick a token per position from masked logits.
 
@@ -211,7 +189,9 @@ def generate(model, device, *, sequence_type, sampler, steps, temperature,
                 # drop notes the model predicts as NUL ("shouldn't exist") so the
                 # sequence is clean note tuples again -- required by the mistake
                 # kernel's input contract, and the desired final output format.
-                idx = _compact_nul_notes(idx)
+                # Timing-preserving: each removed note's shift folds into the
+                # closest previous real note, so total duration is unchanged.
+                idx = msc.clean_insertions(idx, preserve_timing=True)
             if step == steps - 1:
                 seq = idx                                   # clean output
             else:

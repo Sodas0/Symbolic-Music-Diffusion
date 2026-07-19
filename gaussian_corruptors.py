@@ -63,8 +63,12 @@ def OGDiscreteGaussianCorruption(batch, attention_masks, t_val=None):
     # reverse sampler (t_val: [4]/[1,4] broadcast over the batch, or a scalar).
     category_width = (category_maxs - category_starts).float()  # shape: [4]
     if t_val is not None:
+        # [4]/[1,4] broadcast over the batch; scalar ok; [B, 4] = per-sample levels.
         time_step = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
-        time_step = time_step.reshape(1, -1).expand(batch_size, category_starts.numel()).contiguous()
+        if time_step.dim() == 2 and time_step.shape == (batch_size, category_starts.numel()):
+            time_step = time_step.contiguous()
+        else:
+            time_step = time_step.reshape(1, -1).expand(batch_size, category_starts.numel()).contiguous()
     else:
         time_step = torch.rand(batch_size, category_starts.numel(), device=batch.device)  # shape: [batch_size, 4]
     # Map the conditioning level to a std: t in [0, 1) -> sigma in [0, category_width/2).
@@ -298,10 +302,14 @@ def GaussianCorruptionDenseBase(batch, attention_masks, variant = "D1", match = 
 
     # time_step is the conditioning t the model sees. Random per (sample,
     # category) for training; or the GIVEN per-category levels for the reverse
-    # sampler (t_val: [4]/[1,4] broadcast over the batch, or a scalar).
+    # sampler (t_val: [4]/[1,4] broadcast over the batch, or a scalar; [B, 4]
+    # gives per-sample levels for test_with_resample.py).
     if t_val is not None:
         time_step = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
-        time_step = time_step.reshape(1, -1).expand(batch_size, category_starts.numel()).contiguous()
+        if time_step.dim() == 2 and time_step.shape == (batch_size, category_starts.numel()):
+            time_step = time_step.contiguous()
+        else:
+            time_step = time_step.reshape(1, -1).expand(batch_size, category_starts.numel()).contiguous()
     else:
         time_step = torch.rand(batch_size, category_starts.numel(), device=batch.device) # shape: [batch_size, 4]
     # Determine std based on which dense gaussian varint is being used:
@@ -618,9 +626,13 @@ def D3PMGaussianCorruption(batch, attention_masks, match=None, t_val=None):
     #    sample t ~ U(0,1) when training. This is schedule-agnostic -- `match` only
     #    affects how t maps to a timestep in step 2.
     if t_val is not None:
-        # per-category levels [4]/[1,4] (broadcast over the batch); scalar also ok.
+        # per-category levels [4]/[1,4] (broadcast over the batch); scalar also
+        # ok; [B, 4] gives per-sample levels (test_with_resample.py).
         t_vals = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
-        t_vals = t_vals.reshape(1, -1).expand(B, ncat).contiguous()
+        if t_vals.dim() == 2 and t_vals.shape == (B, ncat):
+            t_vals = t_vals.contiguous()
+        else:
+            t_vals = t_vals.reshape(1, -1).expand(B, ncat).contiguous()
     else:
         t_vals = torch.rand(B, ncat, device=batch.device)
 
