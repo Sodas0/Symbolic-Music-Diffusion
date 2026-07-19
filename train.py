@@ -75,7 +75,9 @@ def _corruptor_run_label(train_config):
     parts.append(train_config.corruptor_sub_variant)
   return "_".join(parts)
 
-def main(train_config, model_config, model_size):
+def main(train_config, model_config, model_size,
+         train_set="./data/aria-packed/train.npy",
+         validation_set="./data/aria-packed/validation.npy"):
   device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
   if device.type == 'cuda':
     print(f'>> Loading model to GPU: {torch.cuda.get_device_name(0)}')
@@ -147,9 +149,6 @@ def main(train_config, model_config, model_size):
   eff_bs = train_config.batch_size * train_config.accum_steps
   print(f">> batch_size={train_config.batch_size}  accum_steps={train_config.accum_steps}  "
         f"effective_batch={eff_bs}")
-
-  train_set = "./data/aria-packed/train.npy"
-  validation_set = "./data/aria-packed/validation.npy"
 
   train_dataset = dataloader.SymbolicMusicDataset(train_set)
   val_dataset   = dataloader.SymbolicMusicDataset(validation_set)
@@ -352,6 +351,12 @@ if __name__ == '__main__':
                       help='Disable gradient checkpointing (uses more VRAM, slightly faster)')
   parser.add_argument('--no_wandb',            action='store_true',
                       help='Disable wandb logging even if USE_WANDB=True')
+  parser.add_argument('--train_set', type=str, default="./data/aria-packed/train.npy",
+                      help='Training data: packed .npy or a folder of token .txt files '
+                           '(default: ./data/aria-packed/train.npy)')
+  parser.add_argument('--val_set',   type=str, default="./data/aria-packed/validation.npy",
+                      help='Validation data: packed .npy or a folder of token .txt files '
+                           '(default: ./data/aria-packed/validation.npy)')
   args = parser.parse_args()
 
   train_config = TrainConfig(
@@ -377,4 +382,5 @@ if __name__ == '__main__':
   # entry is never mutated.
   model_config = replace(model_lib.PRESETS[args.model_size],
                          corrupt_dims=train_config.corruptor.corruption_dimensions)
-  main(train_config, model_config, args.model_size)
+  main(train_config, model_config, args.model_size,
+       train_set=args.train_set, validation_set=args.val_set)
