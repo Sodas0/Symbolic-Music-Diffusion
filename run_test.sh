@@ -6,11 +6,11 @@
 #SBATCH --account=eecs
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=6
-#SBATCH --mem=64G
+#SBATCH --mem=80G
 #SBATCH --time=0-02:00:00
 
-# Run the single-step denoising eval (test.py) on ONE checkpoint.
-#
+# Run the single-step denoising eval (test.py) on ONE checkpoint. 
+# 
 # Usage: paste the checkpoint path into CKPT below, then run:
 #   ./run_test.sh           (locally, env already active)
 #   sbatch  run_test.sh     (on the cluster)
@@ -31,7 +31,7 @@
 #   saved_models/tiny/MistakeSimCorruptionV1/<ckpt>.pt          (linear subs)
 #   saved_models/tiny/MistakeSimCorruptionV1_mask/<ckpt>.pt     (subs H-matched to masking)
 #   saved_models/tiny/MistakeSimCorruptionV1_uniform/<ckpt>.pt  (subs H-matched to uniform)
-CKPT="saved_models/tiny/D3PMGaussianCorruption/DIT_epoch=61_val=3.2756.pt"
+CKPT="saved_models/tiny/MistakeSimCorruptionV1/DIT_epoch=8_val=2.8019.pt"
 
 # Optional extra flags passed straight to test.py (leave empty for defaults):
 EXTRA_ARGS=()
