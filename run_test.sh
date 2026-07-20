@@ -7,7 +7,7 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=6
 #SBATCH --mem=80G
-#SBATCH --time=0-24:00:00
+#SBATCH --time=0-48:00:00
 
 # Run the single-step denoising eval (test.py) on ONE checkpoint. 
 # 
@@ -31,7 +31,7 @@
 #   saved_models/tiny/MistakeSimCorruptionV1/<ckpt>.pt          (linear subs)
 #   saved_models/tiny/MistakeSimCorruptionV1_mask/<ckpt>.pt     (subs H-matched to masking)
 #   saved_models/tiny/MistakeSimCorruptionV1_uniform/<ckpt>.pt  (subs H-matched to uniform)
-CKPT="saved_models/tiny/MistakeSimCorruptionV1/DIT_epoch=8_val=2.8019.pt"
+CKPT="saved_models/tiny/MistakeSimCorruptionV1_uniform/DIT_epoch=4_val=1.2897_icap=0.5_dcap=0.5_slope=-1.pt"
 
 # Optional extra flags passed straight to test.py (leave empty for defaults):
 EXTRA_ARGS=()
