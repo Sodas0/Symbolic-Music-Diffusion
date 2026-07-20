@@ -109,6 +109,13 @@ def main(train_config, model_config, model_size,
         "use_amp":       train_config.use_amp,
         "gradient_checkpointing": train_config.gradient_checkpointing,
         "vocab_size":    tokenizer.VOCAB_SIZE,
+        # mistake-sim corruption hyper-parameters (file-level constants in
+        # mistake_sim_corruptors.py); logged only when they apply.
+        **({"insertion_rate_cap": mistake_sim_corruptors.INSERTION_RATE_CAP,
+            "deletion_rate_cap":  mistake_sim_corruptors.DELETION_RATE_CAP,
+            "distribution_slope": mistake_sim_corruptors.DISTRIBUTION_SLOPE}
+           if train_config.corruptor is mistake_sim_corruptors.MistakeSimCorruptionV1
+           else {}),
       },
     )
     print(f">> wandb: {wandb.run.url}")
@@ -305,9 +312,15 @@ def main(train_config, model_config, model_size,
 
     # Save model after each epoch. Path: ./saved_models/<size>/<corruptor[_variant[_sub_variant]]>/DIT_epoch=N_val=L.pt
     # `train_config.corruptor.__name__` works because staticmethod unwraps to the bare function on access.
+    # Mistake-sim checkpoints additionally embed the corruption hyper-parameters
+    # (_icap=..._dcap=..._slope=...) in the filename; the test scripts parse the
+    # name and warn if the current file-level constants don't match.
     save_dir = Path(f"./saved_models/{model_size}/{_corruptor_run_label(train_config)}")
     save_dir.mkdir(parents=True, exist_ok=True)
-    save_path = save_dir / f"DIT_epoch={epoch}_val={val_loss:.4f}.pt"
+    hp_suffix = (mistake_sim_corruptors.hyperparam_suffix()
+                 if train_config.corruptor is mistake_sim_corruptors.MistakeSimCorruptionV1
+                 else "")
+    save_path = save_dir / f"DIT_epoch={epoch}_val={val_loss:.4f}{hp_suffix}.pt"
     torch.save(model.state_dict(), save_path)
 
   if log:

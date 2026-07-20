@@ -1026,6 +1026,12 @@ def main() -> None:
         print(f">> Corruptor (auto from '{corruption_label}'): {corruptor.__name__}  "
               f"variant={corruptor_variant}  sub_variant={corruptor_sub_variant}")
 
+    # Mistake-sim checkpoints embed their corruption hyper-parameters in the
+    # filename (train.py's hyperparam_suffix); warn if the current file-level
+    # constants differ, since the eval corruption would then not match training.
+    if corruptor is mistake_sim_corruptors.MistakeSimCorruptionV1:
+        mistake_sim_corruptors.check_hyperparams_match(Path(args.checkpoint).name)
+
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f">> Device: {device}")
     if device.type == 'cuda':
@@ -1061,6 +1067,11 @@ def main() -> None:
                 "corruptor_variant":     corruptor_variant,
                 "corruptor_sub_variant": corruptor_sub_variant,
                 "corruptor_auto_detected": args.corruptor is None,
+                **({"insertion_rate_cap": mistake_sim_corruptors.INSERTION_RATE_CAP,
+                    "deletion_rate_cap":  mistake_sim_corruptors.DELETION_RATE_CAP,
+                    "distribution_slope": mistake_sim_corruptors.DISTRIBUTION_SLOPE}
+                   if corruptor is mistake_sim_corruptors.MistakeSimCorruptionV1
+                   else {}),
             },
         )
         print(f">> wandb: {wandb.run.url}")

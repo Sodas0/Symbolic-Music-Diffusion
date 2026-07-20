@@ -7,13 +7,13 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=6
 #SBATCH --mem=80G
-#SBATCH --time=0-02:00:00
+#SBATCH --time=0-24:00:00
 
 # Run the single-step denoising eval (test.py) on ONE checkpoint. 
 # 
 # Usage: paste the checkpoint path into CKPT below, then run:
 #   ./run_test.sh           (locally, env already active)
-#   sbatch  run_test.sh     (on the cluster)
+#   sbatch  run_test.sh     (on the cluster) 
 #
 # The corruptor is auto-detected from the checkpoint's directory name by test.py
 # (layout: saved_models/<size>/<corruptor_label>/<ckpt>.pt), so you only set the

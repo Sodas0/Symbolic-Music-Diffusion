@@ -126,7 +126,7 @@ for t in (0.25, 0.5):
         yb, xb, vb, cb, mb = unit_call(base_big, t_ins=t, seed=100 + trial)
         counts.append(int((yb == NUL).sum(dtype=torch.long)))  # mode "0": one NUL (the pitch) per inserted note
     mean = statistics.mean(counts) / B
-    expect = N * t
+    expect = N * t * msc.INSERTION_RATE_CAP   # effective rate = cap * t_ins
     assert abs(mean - expect) < 0.15 * expect, (t, mean, expect)
 assert unit_call(base, t_ins=0.0, seed=5)[0].eq(base).all(), "t=0 -> no insertions"
 half_big = make_batch(B, 45, S_BIG, seed=2)  # half as many notes -> half the insertions
@@ -138,14 +138,14 @@ ok(f"E[n_ins] ~ N*t (checked t=0.25, 0.5, untruncated); halving N halves inserti
 # --- stage 3: placement is unique + roughly uniform --------------------------
 print("[stage 3] mistake slot placement")
 slot_counts = torch.zeros(100)
-for trial in range(150):
+for trial in range(400):   # capped rates -> few insertions/row; more trials for stable counts
     yb, *_ = unit_call(base, t_ins=0.3, seed=300 + trial)
     for b in range(B):
         L = int((yb[b] != PAD).sum())
         slots = yb[b, :L].reshape(-1, 4)
         m_idx = (slots[:, 0] == NUL).nonzero().flatten()
         slot_counts.scatter_add_(0, m_idx.clamp(max=99), torch.ones(len(m_idx)))
-u = slot_counts[:95]  # slots present in ~every trial
+u = slot_counts[:N]  # only the first N slots exist in every trial (n_ins can be small under the cap)
 assert u.min() > 0.5 * u.mean() and u.max() < 1.5 * u.mean(), (u.min(), u.mean(), u.max())
 ok(f"placement ~uniform over slots (min {int(u.min())} / mean {u.mean():.0f} / max {int(u.max())})")
 

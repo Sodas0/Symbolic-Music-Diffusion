@@ -29,7 +29,7 @@ source /nfs/guille/eecs_research/soundbendor/ianT/miniconda/bin/activate /nfs/gu
 #       SUBSTITUTION kernels (pitch/vel/dur/shift, t_val dims 0-3); the
 #       insertion / deletion rates (dims 4-5) are raw probabilities and have no
 #       entropy schedule to match. Trains a corrupt_dims=6 model (automatic).
-RUN=1
+RUN=7 
 
 if [ "$RUN" -eq 1 ]; then
     # D3PM Gaussian — native linear-beta schedule

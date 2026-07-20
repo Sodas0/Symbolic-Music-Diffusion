@@ -17,6 +17,74 @@ from torch.utils.data import DataLoader, Dataset
 
 _UNIFORM_PRIORS_DEFAULT_PATH = "data/uniform_entropy_priors.npz"
 
+# Effective insertion rate = INSERTION_RATE_CAP * t_ins: caps how many mistake
+# notes can be added (t_ins = 1.0 -> INSERTION_RATE_CAP insertions per real
+# note). Without a cap, high-t sequences are majority-NUL-target, which
+# dominates the pitch loss and teaches the model to flood NUL (100% insertion
+# would be low-entropy). Effective deletion rate = DELETION_RATE_CAP * t_del,
+# analogously.
+#
+# The values are set so that the mistake-sim pitch task's expected per-position
+# entropy E[H(X0|Xt)] (substitutions + insertion-identity + deleted-pitch
+# uncertainty, position-level/context-free accounting under the empirical
+# pitch prior) equals the substitution-only baseline E_t~U[H_sub(t)] for the
+# NATIVE (match=None) linear-beta pitch kernel -- i.e. adding ins/del does not
+# make the pitch problem harder in expectation than uniform-t substitutions
+# alone. Insertions DILUTE per-slot substitution entropy (an inserted slot's
+# target is NUL, carrying only the identity bit), which is what pays for the
+# entropy the two channels add. Solved by MutualInformation/solve_mistake_rate_caps.py
+# (re-run it after changing kernels, schedule, or the skew slope): shared-cap
+# parity solution for the native kernel at slope 0 is c = 0.1087 (~5.1% of
+# slots inserted, ~5.4% of pitches deleted in expectation). Caveats from the
+# solver: the native baseline sits at 96.5% of the pitch prior entropy, so the
+# parity equation mostly pins the INSERTION cap (identity entropy vs dilution);
+# the deletion cap is cheap/ill-conditioned there. For the H-matched
+# substitution variants no small-cap parity solution exists at all -- run
+# solve_mistake_rate_caps.py (in MutualInformaiton folder) to print the per-variant numbers.
+INSERTION_RATE_CAP = 0.5
+DELETION_RATE_CAP = 0.5
+
+# Training distribution of the insertion/deletion t values (dims 4-5): linear
+# density f(t) = (1 - s/2) + s*t on [0, 1]; s = 0 is uniform, s < 0 skews
+# toward low rates (s = -1: density 1.5 at t=0 down to 0.5 at t=1; s = -2 is
+# the steepest valid ramp). Applies whenever the corruptor samples its own t
+# (training and test-set eval); explicitly passed t_val bypasses it, so the
+# ancestral sampler / re-noise paths are unaffected. See MistakeSimCorruptionV1.
+DISTRIBUTION_SLOPE = -1.0
+
+
+def hyperparam_suffix():
+    """Filename suffix recording the mistake-sim corruption hyper-parameters,
+    appended to checkpoint names by train.py (e.g. '_icap=0.5_dcap=0.5_slope=-1')
+    so a model's corruption settings are visible from its filename and checkable
+    at eval time (see check_hyperparams_match)."""
+    return (f"_icap={INSERTION_RATE_CAP:g}"
+            f"_dcap={DELETION_RATE_CAP:g}"
+            f"_slope={DISTRIBUTION_SLOPE:g}")
+
+
+def check_hyperparams_match(checkpoint_name):
+    """Warn if the icap/dcap/slope values embedded in a checkpoint filename
+    (see hyperparam_suffix) differ from this module's current constants --
+    i.e. the eval-time corruption would not match the corruption the model was
+    trained on. Filenames without embedded values (checkpoints from before the
+    suffix existed) are skipped silently. Returns True when nothing mismatched."""
+    import re
+    current = {"icap": INSERTION_RATE_CAP, "dcap": DELETION_RATE_CAP,
+               "slope": DISTRIBUTION_SLOPE}
+    ok = True
+    for key, cur in current.items():
+        m = re.search(rf"{key}=(-?\d+(?:\.\d+)?)", checkpoint_name)
+        if m is None:
+            continue
+        saved = float(m.group(1))
+        if abs(saved - cur) > 1e-9:
+            print(f">> WARNING: checkpoint was trained with {key}={saved:g} but "
+                  f"mistake_sim_corruptors.py currently sets {key}={cur:g} -- the "
+                  f"eval corruption will NOT match the training corruption.")
+            ok = False
+    return ok
+
 _D3PM_T = 1000                 # number of diffusion timesteps (upstream uses 1000)
 _D3PM_BETA_START = 1e-5        # linear beta start (see "low-end resolution" note above;
                                # 1e-4 is the DDPM/D3PM-standard, raise to it for exact
@@ -337,7 +405,8 @@ def _apply_insertion_mistakes(batch, valid, cat_idx, t_vals, timeshift_mode="0")
     sel = valid & (cat_idx == 0)
     insert_rng = torch.rand(B, S, device=dev)
     insert_thresh = (t_vals[:, 4]).unsqueeze(1)   # [B, 1]; col 4 = insertion rate
-    n_ins = (sel & (insert_rng < insert_thresh)).sum(1)                      # [B] insertions per sequence
+    n_ins = (INSERTION_RATE_CAP
+             * (sel & (insert_rng < insert_thresh)).sum(1)).round().long()   # [B] insertions per sequence
 
     # 2. Reserve space for originals + insertions, EXCLUDING the buffer/PAD
     #    region (we never insert mistakes into it). Work at note granularity:
@@ -514,9 +583,26 @@ def _apply_insertion_mistakes(batch, valid, cat_idx, t_vals, timeshift_mode="0")
     return batch, corrupt_batch, valid, cat_idx, corruption_mask
 
 
-def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None):
+def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None,
+                           distribution_slope=None):
     """
+    distribution_slope: shapes the TRAINING distribution of the insertion- and
+        deletion-rate t values (dims 4-5) when t_val is None. They are drawn
+        from the linear density f(t) = (1 - s/2) + s*t on [0, 1] instead of
+        uniform; s = 0 is exactly uniform, s < 0 skews toward low rates
+        (s = -1: density 1.5 at t=0 down to 0.5 at t=1; s = -2 is the
+        steepest valid ramp, 2(1-t)). Valid range [-2, 2]. None (default)
+        uses the module hyper-parameter DISTRIBUTION_SLOPE, so training and
+        test-set eval pick up the file-level setting automatically. The four
+        substitution dims always stay uniform -- they are part of the
+        matched-H cross-kernel protocol, which assumes every kernel trains on
+        the same t distribution. Explicitly passed t_val bypasses sampling, so
+        the slope never affects the ancestral sampler / re-noise paths.
     """
+    if distribution_slope is None:
+        distribution_slope = DISTRIBUTION_SLOPE
+    if not -2.0 <= distribution_slope <= 2.0:
+        raise ValueError(f"distribution_slope must be in [-2, 2], got {distribution_slope}")
     B = batch.shape[0]
     starts, maxs = _d3pm_category_bounds()
     category_starts = torch.tensor(starts, device=batch.device)
@@ -544,6 +630,15 @@ def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None):
             t_vals = t_vals.reshape(1, -1).expand(B, ncat).contiguous()
     else:
         t_vals = torch.rand(B, ncat, device=batch.device)
+        if distribution_slope != 0.0:
+            # Inverse-CDF sampling of the linear density f(t) = a + s*t
+            # (a = 1 - s/2), in the rationalized form that is exact and
+            # stable across the whole slope range (s -> 0 reduces to t = u).
+            # Applied to the insertion/deletion dims only (see docstring).
+            s = distribution_slope
+            a = 1.0 - 0.5 * s
+            u = t_vals[:, 4:6]
+            t_vals[:, 4:6] = 2.0 * u / (a + torch.sqrt(a * a + 2.0 * s * u))
 
     # 2. Map t_vals -> diffusion timestep `step` per the schedule.
     if match is None:
@@ -569,7 +664,7 @@ def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None):
     # u ~ U(0,1) at every position; AND-ing with `sel` below means only valid pitch
     # positions can ever qualify for deletion. P(delete) = the deletion-rate t_val.
     delete_rng = torch.rand(B, batch.shape[1], device=batch.device)
-    delete_thresh = (t_vals[:, 5]).unsqueeze(1)  # [B, 1]; col 5 = deletion rate
+    delete_thresh = (DELETION_RATE_CAP * t_vals[:, 5]).unsqueeze(1)  # [B, 1]; col 5 = deletion rate (effective = cap * t)
     delete_positions = sel & (delete_rng < delete_thresh)
     b_del_pos, s_del_pos = delete_positions.nonzero(as_tuple=True)
     corrupt_batch[b_del_pos, s_del_pos] = tokenizer.MISTAKE_ID
