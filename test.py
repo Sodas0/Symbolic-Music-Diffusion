@@ -752,13 +752,14 @@ def print_reconstruction(all_results, label='') -> None:
 
 
 def _improvement_bins(pred_by_t, corr_by_t):
-    """Per-t-bin improvement of the model over the corrupted input, for one run.
-    dist_imp = corrupted - predicted (positive = distance shrunk); acc_imp =
-    predicted - corrupted (positive = accuracy gained). n is the shared
-    accuracy denominator (identical for the two subsets over the same positions).
-    Feed the resulting list to _aggregate_by_t to average over runs."""
+    """Per-t-bin CHANGE of the model over the corrupted input, for one run:
+    both metrics are (predicted - corrupted). For distance a NEGATIVE change is
+    the improvement (error reduced); for accuracy a POSITIVE change is the
+    improvement (accuracy gained). n is the shared accuracy denominator
+    (identical for the two subsets over the same positions). Feed the resulting
+    list to _aggregate_by_t to average over runs."""
     return [{'t_range': p['t_range'], 'n': p['n'],
-             'dist_imp': c['mean_dist'] - p['mean_dist'],
+             'dist_imp': p['mean_dist'] - c['mean_dist'],
              'acc_imp':  p['accuracy'] - c['accuracy']}
             for p, c in zip(pred_by_t, corr_by_t)]
 
@@ -803,11 +804,11 @@ def print_corrupted(all_results, label='') -> None:
 
 
 def print_improvement(all_results, label='') -> None:
-    """Improvement (model prediction vs. corrupted input) section for one run
+    """Change (model prediction vs. corrupted input) section for one run
     (list length 1) or an aggregate over runs (length N: mean ± std), for the
-    'all' subset. Sign convention: POSITIVE = the model made it better.
-    Δaccuracy = predicted - corrupted; Δmean_dist = corrupted - predicted (lower
-    distance is better, so positive means the model shrank it).
+    'all' subset. Both metrics are reported as (predicted - corrupted):
+      Δ mean distance  -- NEGATIVE is the improvement (error reduced)
+      Δ exact accuracy -- POSITIVE is the improvement (accuracy gained)
 
     For mistake-sim an INSERTIONS / DELETIONS block follows: insertion NUL
     accuracy and timing net (the model's ins/del quality), plus -- for
@@ -816,13 +817,13 @@ def print_improvement(all_results, label='') -> None:
     the real-deletion NUL rate. Deletions/insertions have no substitution-style
     corrupted baseline to diff against, so these are the model's own metrics."""
     n = len(all_results)
-    header = f"  IMPROVEMENT (model vs. corrupted input){f'  [{label}]' if label else ''}"
+    header = f"  CHANGE (model prediction - corrupted input){f'  [{label}]' if label else ''}"
     print(f"\n{'=' * 64}")
     print(header)
-    print(f"  + = model improved (acc up / dist down)")
+    print(f"  distance: - = better (error reduced)    accuracy: + = better (more accurate)")
     print(f"{'=' * 64}  —  ALL real tokens")
     for cat_id, (attr_name, units) in _ATTR.items():
-        d_imp = [r['all_corrupted'][attr_name]['mean_dist'] - r['all'][attr_name]['mean_dist']
+        d_imp = [r['all'][attr_name]['mean_dist'] - r['all_corrupted'][attr_name]['mean_dist']
                  for r in all_results]
         a_imp = [r['all'][attr_name]['accuracy'] - r['all_corrupted'][attr_name]['accuracy']
                  for r in all_results]
@@ -1076,15 +1077,16 @@ def save_aggregate(all_results: list, output_dir: Path) -> None:
                                   np.mean(dists), np.std(dists),
                                   np.mean(accs),  np.std(accs)])
 
-    # improvement (model vs. corrupted input), 'all' subset; + = model better
+    # change (model - corrupted input), 'all' subset. Both are predicted -
+    # corrupted: distance change < 0 = better (error down); accuracy change > 0 = better.
     if 'all_corrupted' in all_results[0]:
         with open(output_dir / 'aggregate_improvement.csv', 'w', newline='') as f:
             writer = csv.writer(f)
             writer.writerow(['subset', 'attribute',
-                             'dist_improvement_mean', 'dist_improvement_std',
-                             'accuracy_improvement_mean', 'accuracy_improvement_std'])
+                             'dist_change_mean', 'dist_change_std',
+                             'accuracy_change_mean', 'accuracy_change_std'])
             for _, (attr_name, _) in _ATTR.items():
-                d_imp = [r['all_corrupted'][attr_name]['mean_dist'] - r['all'][attr_name]['mean_dist']
+                d_imp = [r['all'][attr_name]['mean_dist'] - r['all_corrupted'][attr_name]['mean_dist']
                          for r in all_results]
                 a_imp = [r['all'][attr_name]['accuracy'] - r['all_corrupted'][attr_name]['accuracy']
                          for r in all_results]
@@ -1109,13 +1111,14 @@ def save_aggregate(all_results: list, output_dir: Path) -> None:
                                      bt['mean_dist_mean'], bt['mean_dist_std'],
                                      bt['accuracy_mean'],  bt['accuracy_std'], bt['n']])
 
-    # improvement (model - corrupted) by corruption level t, 'all' subset
+    # change (model - corrupted) by corruption level t, 'all' subset
+    # (distance change < 0 = better; accuracy change > 0 = better)
     if 'all_corrupted' in all_results[0]:
         with open(output_dir / 'aggregate_improvement_by_t.csv', 'w', newline='') as f:
             writer = csv.writer(f)
             writer.writerow(['subset', 'attribute', 't_lo', 't_hi',
-                             'dist_improvement_mean', 'dist_improvement_std',
-                             'accuracy_improvement_mean', 'accuracy_improvement_std', 'n_total'])
+                             'dist_change_mean', 'dist_change_std',
+                             'accuracy_change_mean', 'accuracy_change_std', 'n_total'])
             for _, (attr_name, _) in _ATTR.items():
                 for bt in _aggregate_by_t(all_results, lambda r, a=attr_name: _improvement_bins(
                         r['all'][a]['by_t'], r['all_corrupted'][a]['by_t'])):
@@ -1449,9 +1452,10 @@ def main() -> None:
                     agg[f"agg/{subset}/{attr_name}/mean_dist_std"]  = float(np.std(dists))
                     agg[f"agg/{subset}/{attr_name}/accuracy_mean"]  = float(np.mean(accs))
                     agg[f"agg/{subset}/{attr_name}/accuracy_std"]   = float(np.std(accs))
-            # improvement: model minus corrupted input, 'all' subset (+ = model better)
+            # change: model - corrupted input, 'all' subset. distance change < 0
+            # = better (error reduced); accuracy change > 0 = better.
             for attr_name in ('pitch', 'velocity', 'duration', 'time_shift'):
-                d_imp = [r['all_corrupted'][attr_name]['mean_dist'] - r['all'][attr_name]['mean_dist']
+                d_imp = [r['all'][attr_name]['mean_dist'] - r['all_corrupted'][attr_name]['mean_dist']
                          for r in all_results]
                 a_imp = [r['all'][attr_name]['accuracy'] - r['all_corrupted'][attr_name]['accuracy']
                          for r in all_results]
