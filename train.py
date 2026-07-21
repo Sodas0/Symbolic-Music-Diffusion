@@ -54,6 +54,12 @@ class TrainConfig:
   # recompute them during backward. Massive activation-memory savings (~O(n_blocks) ->
   # ~O(1)) at the cost of one extra forward pass per step (~+33% wall time).
   gradient_checkpointing: bool = True
+  # Data augmentation (train loader only): per-sequence pitch shift, velocity
+  # shift, and time dilation applied to the clean input before corruption. See
+  # dataloader.augment_batch. augment_opts overrides the per-augmentation
+  # toggles / ranges (None -> all three on at default ranges).
+  augment: bool = True
+  augment_opts: dict = None
   # ------------------------------------------------------------------------
   # staticmethod prevents Python's descriptor protocol from turning class-attribute functions into
   # bound methods. Without it, `train_config.corruptor` evaluates to a method bound to train_config,
@@ -108,6 +114,7 @@ def main(train_config, model_config, model_size,
         "weight_decay":  train_config.weight_decay,
         "use_amp":       train_config.use_amp,
         "gradient_checkpointing": train_config.gradient_checkpointing,
+        "augment":       train_config.augment,
         "vocab_size":    tokenizer.VOCAB_SIZE,
         # mistake-sim corruption hyper-parameters (file-level constants in
         # mistake_sim_corruptors.py); logged only when they apply.
@@ -160,6 +167,11 @@ def main(train_config, model_config, model_size,
   train_dataset = dataloader.SymbolicMusicDataset(train_set)
   val_dataset   = dataloader.SymbolicMusicDataset(validation_set)
 
+  # Data augmentation is TRAINING-ONLY: on for the train loader, off for val
+  # (validation must score the un-augmented data). train_config.augment toggles
+  # the whole thing; augment_opts (if set) selects the individual augmentations.
+  if train_config.augment:
+    print(">> Data augmentation: ON  (pitch shift / velocity shift / time dilation, train only)")
   train_loader = dataloader.SymbolicMusicDataloader(
         train_dataset,
         batch_size=train_config.batch_size,
@@ -170,6 +182,9 @@ def main(train_config, model_config, model_size,
         corruptor=train_config.corruptor,
         corruptor_variant=train_config.corruptor_variant,
         corruptor_sub_variant=train_config.corruptor_sub_variant,
+        augment=train_config.augment,
+        augment_opts=train_config.augment_opts,
+        device=device,   # augment + corrupt on the GPU, not CPU
     )
 
   val_loader = dataloader.SymbolicMusicDataloader(
@@ -182,6 +197,8 @@ def main(train_config, model_config, model_size,
         corruptor=train_config.corruptor,
         corruptor_variant=train_config.corruptor_variant,
         corruptor_sub_variant=train_config.corruptor_sub_variant,
+        augment=False,   # never augment validation data
+        device=device,   # corrupt on the GPU, not CPU
     )
 
   # The corruptor is a plain function with no learnable params; nothing to add to the optimizer.
@@ -364,6 +381,9 @@ if __name__ == '__main__':
                       help='Disable gradient checkpointing (uses more VRAM, slightly faster)')
   parser.add_argument('--no_wandb',            action='store_true',
                       help='Disable wandb logging even if USE_WANDB=True')
+  parser.add_argument('--no_augment',          action='store_true',
+                      help='Disable training-time data augmentation (pitch/velocity '
+                           'shift + time dilation). Augmentation is ON by default.')
   parser.add_argument('--train_set', type=str, default="./data/aria-packed/train.npy",
                       help='Training data: packed .npy or a folder of token .txt files '
                            '(default: ./data/aria-packed/train.npy)')
@@ -380,6 +400,7 @@ if __name__ == '__main__':
     accum_steps          = args.accum_steps,
     use_amp              = not args.no_amp,
     gradient_checkpointing = not args.no_grad_checkpoint,
+    augment              = not args.no_augment,
   )
   train_config.corruptor = _CORRUPTORS[args.corruptor]
   train_config.corruptor_variant = args.corruptor_variant

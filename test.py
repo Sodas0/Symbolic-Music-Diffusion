@@ -278,6 +278,7 @@ def evaluate(
         corruptor=corruptor,
         corruptor_variant=corruptor_variant,
         corruptor_sub_variant=corruptor_sub_variant,
+        device=device,   # corrupt on the GPU, not CPU (no augmentation at eval)
     )
 
     # category table – maps vocab id → category id

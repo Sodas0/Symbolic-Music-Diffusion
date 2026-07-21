@@ -24,6 +24,80 @@ MASK_IDs	= tokenizer.MASK_IDs # mask order: pitch, velocity, duration, time-shif
 
 
 # ---------------------------------------------------------------------------
+# Data augmentation
+# ---------------------------------------------------------------------------
+def augment_batch(batch, attention_mask,
+                  pitch_shift=True, velocity_shift=True, time_dilation=True,
+                  pitch_range=5, velocity_range=5, dilation=0.1):
+    """Per-sequence musical data augmentation on a CLEAN [B, S] token batch.
+
+    Each sequence gets ONE independent random transform of each enabled kind
+    (the same shift/factor is applied to every note in that sequence). Only real
+    content tokens are touched -- PAD / mask / <NUL> sit outside the category
+    windows and pass through unchanged. Category is read from the token value
+    (bucketize), same scheme as the corruptors, so this is robust to layout.
+
+    1. pitch_shift:    add a per-sequence integer in [-pitch_range, pitch_range]
+       to every pitch (transpose). Clamped to the valid MIDI pitch range
+       [0, 127]; notes at the extremes saturate rather than wrap.
+    2. velocity_shift: add a per-sequence integer in [-velocity_range,
+       velocity_range] to every velocity. Clamped to value [1, 127] -- NOT 0,
+       since velocity 0 would effectively delete the note.
+    3. time_dilation:  multiply every duration and time-shift by a per-sequence
+       factor in [1 - dilation, 1 + dilation]. Because the duration/time-shift
+       bins are NON-UNIFORM (20 ms / 100 ms / 1 s regions), this is done in
+       seconds: token -> seconds (TIME_BINS) -> * factor -> re-bin. Re-binning
+       uses STOCHASTIC rounding -- a value landing between grid points TIME_BINS[k]
+       and TIME_BINS[k+1] rounds up with probability equal to its fractional
+       position (unbiased in expectation), i.e. a weighted "random ceil/floor".
+       Values past the top bin (20 s) saturate at it.
+
+    Returns a new [B, S] LongTensor; `batch` is not modified.
+    """
+    B, S = batch.shape
+    dev = batch.device
+    out = batch.clone()
+
+    p_lo, p_hi = tokenizer.PITCH_IDS_START + 1,      tokenizer.VELOCITY_IDS_START - 1
+    v_lo, v_hi = tokenizer.VELOCITY_IDS_START + 1,   tokenizer.DURATION_IDS_START - 1
+    starts = torch.tensor([p_lo, v_lo, tokenizer.DURATION_IDS_START + 1,
+                           tokenizer.TIME_SHIFT_IDS_START + 1], device=dev)
+    maxs = torch.tensor([v_hi, tokenizer.DURATION_IDS_START - 1,
+                         tokenizer.TIME_SHIFT_IDS_START - 1, tokenizer.VOCAB_SIZE - 1], device=dev)
+    cat_idx = (torch.bucketize(batch, starts, right=True) - 1).clamp_(min=0)
+    valid = attention_mask.bool() & (batch >= starts[cat_idx]) & (batch <= maxs[cat_idx])
+
+    if pitch_shift:
+        shift = torch.randint(-pitch_range, pitch_range + 1, (B, 1), device=dev)
+        m = valid & (cat_idx == 0)
+        out = torch.where(m, (batch + shift).clamp(p_lo, p_hi), out) # Note: clamping should never occur since dataset uses real-piano notes (pitch values ~19-107 in MIDI)
+
+    if velocity_shift:
+        shift = torch.randint(-velocity_range, velocity_range + 1, (B, 1), device=dev)
+        m = valid & (cat_idx == 1)
+        out = torch.where(m, (batch + shift).clamp(v_lo, v_hi), out)
+
+    if time_dilation:
+        factor = torch.rand(B, 1, device=dev) * (2 * dilation) + (1 - dilation)   # [1-d, 1+d)
+        time_bins = torch.tensor(tokenizer.TIME_BINS, dtype=torch.float32, device=dev)
+        n = time_bins.numel()
+        for c, start in ((2, tokenizer.DURATION_IDS_START),
+                         (3, tokenizer.TIME_SHIFT_IDS_START)):
+            m = valid & (cat_idx == c)
+            bin_idx = (batch - (start + 1)).clamp(0, n - 1)          # garbage off-category, unused
+            sec = time_bins[bin_idx] * factor                        # [B, S] scaled seconds
+            # bracket [left, right] on the non-uniform grid; stochastic round within it
+            right = torch.searchsorted(time_bins, sec.reshape(-1)).reshape(B, S).clamp(1, n - 1)
+            left = right - 1
+            frac = ((sec - time_bins[left]) / (time_bins[right] - time_bins[left])).clamp(0.0, 1.0)
+            up = torch.rand(B, S, device=dev) < frac
+            new_tok = (start + 1) + torch.where(up, right, left)
+            out = torch.where(m, new_tok, out)
+
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Dataset
 # ---------------------------------------------------------------------------
 class SymbolicMusicDataset(Dataset):
@@ -97,9 +171,20 @@ class SymbolicMusicDataloader(DataLoader):
     """
 
     def __init__(self, *args, corruptor, corruptor_variant=None,
-                 corruptor_sub_variant=None, **kwargs):
+                 corruptor_sub_variant=None, augment=False, augment_opts=None,
+                 device=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.corruptor = corruptor
+        # Compute device for augmentation + corruption. The DataLoader workers
+        # always produce CPU tensors (CUDA in forked workers is unsafe); when a
+        # `device` is given, each batch is moved there in the MAIN process
+        # BEFORE augment/corrupt run, so that work happens on the GPU instead of
+        # blocking the training loop on CPU. None -> run on the batch's native
+        # (CPU) device, the original behavior. The corruptors are device-aware
+        # (their D3PM/Gaussian transition-matrix caches are keyed by device), so
+        # the first GPU batch builds the kernels on the GPU and later batches
+        # reuse them.
+        self.device = torch.device(device) if device is not None else None
         # Pre-build the optional kwargs once: only non-None entries are
         # forwarded, so corruptors that don't accept these params (MaskingCorruption,
         # UniformCorruption) keep their fixed two-arg call signature.
@@ -108,8 +193,28 @@ class SymbolicMusicDataloader(DataLoader):
             self._corruptor_kwargs["variant"] = corruptor_variant
         if corruptor_sub_variant is not None:
             self._corruptor_kwargs["match"] = corruptor_sub_variant
+        # Data augmentation: when `augment` is True, augment_batch() is applied
+        # to each batch's clean input BEFORE corruption, so the corruptor's
+        # target (original_ids) reflects the augmented data. Keep this OFF for
+        # validation / test loaders -- augmentation is a training-only device.
+        # `augment_opts` is forwarded to augment_batch (per-augmentation toggles
+        # and ranges); default {} enables all three at their default ranges.
+        self.augment = augment
+        self.augment_opts = augment_opts or {}
     def __iter__(self):
         for batch in super().__iter__():
+            input_ids = batch['input_ids']
+            attn      = batch['attention_mask']
+            # Move to the compute device FIRST (in the main process) so that
+            # augmentation and corruption run on the GPU rather than on the CPU.
+            # non_blocking overlaps with the previous step when the loader is
+            # pinned (pin_memory=True). If self.device is None this is skipped
+            # and everything stays on CPU (original behavior).
+            if self.device is not None:
+                input_ids = input_ids.to(self.device, non_blocking=True)
+                attn      = attn.to(self.device, non_blocking=True)
+            if self.augment:
+                input_ids = augment_batch(input_ids, attn, **self.augment_opts)
             # `original_ids` is the training target (the y the model is scored
             # against). Every corruptor returns it as its first element; the
             # current corruptors pass the input through unchanged, but a
@@ -119,7 +224,7 @@ class SymbolicMusicDataloader(DataLoader):
             # prediction_mask (or None), passed straight through to
             # DIT.forward.
             original_ids, corrupt_ids, prediction_mask, t_vals = self.corruptor(
-                batch['input_ids'], batch['attention_mask'],
+                input_ids, attn,
                 **self._corruptor_kwargs,
             )
             # Recompute the attention mask from the corruptor's target: a
@@ -130,6 +235,7 @@ class SymbolicMusicDataloader(DataLoader):
             attention_mask = torch.where(original_ids == PAD_ID, 0.0, 1.0)
             yield {
                 **batch,
+                'input_ids':       input_ids,   # augmented (unchanged if augment=False)
                 'attention_mask':  attention_mask,
                 'original_ids':    original_ids,
                 'corrupt_ids':     corrupt_ids,

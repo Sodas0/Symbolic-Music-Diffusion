@@ -167,6 +167,7 @@ def evaluate_resample(
         corruptor=corruptor,
         corruptor_variant=corruptor_variant,
         corruptor_sub_variant=corruptor_sub_variant,
+        device=device,   # corrupt on the GPU, not CPU
     )
     # the corruptor is re-invoked directly for re-noising; rebuild the same
     # optional kwargs the dataloader forwards
