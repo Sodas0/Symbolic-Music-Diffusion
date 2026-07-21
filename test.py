@@ -243,7 +243,7 @@ def evaluate(
           deletion:  n_deleted, accuracy (exact target restored -- for an
                      inserted-then-deleted note, an intentional corruptor
                      feature, the target itself is <NUL>), mean_dist
-                     (semitones, over non-NUL predictions), pred_nul_rate
+                     (semitones, over non-NUL predictions), wrongly_nul_rate
                      (model wrongly confirms the deletion), by_t binned on
                      the deletion-rate t (dim 5)
           timing:    phantom time = predicted shift seconds on inserted notes
@@ -301,6 +301,14 @@ def evaluate(
         subset: {cat_id: _empty_acc() for cat_id in _ATTR}
         for subset in ('all', 'changed')
     }
+    # Parallel accumulator scoring the CORRUPTED INPUT against the truth over
+    # the identical positions -- the "before" baseline the model improves on.
+    # Only the 'all' subset is tracked: on 'changed' the corrupted token never
+    # equals the truth (accuracy is 0 by construction), so it carries no signal.
+    # Same NUL handling as the model's metrics: a corrupted <NUL> (deleted note)
+    # has no defined value distance, so it is excluded from the distance
+    # denominator but counts as wrong in accuracy.
+    acc_corr = {'all': {cat_id: _empty_acc() for cat_id in _ATTR}}
 
     # confusion matrices: for each (subset, cat_id), a 2D array where
     # conf[true_offset, pred_offset] counts how many times that pair occurred.
@@ -319,6 +327,7 @@ def evaluate(
     md = {
         'ins_n': [0] * n_tbins, 'ins_correct': [0] * n_tbins,
         'del_n': [0] * n_tbins, 'del_exact': [0] * n_tbins, 'del_nul': [0] * n_tbins,
+        'del_real_n': [0] * n_tbins,   # count of REAL deletions (target is a real pitch)
         'del_dist_sum': [0.0] * n_tbins, 'del_dist_n': [0] * n_tbins,
         'phantom_sec': 0.0, 'phantom_n': 0,   # predicted shift secs on KEPT inserted notes
         'lost_sec': 0.0, 'lost_n': 0,         # target shift secs on false-NUL real notes
@@ -372,6 +381,10 @@ def evaluate(
         true_vals  = ids_to_values(x0,   categories)
         dist       = (pred_vals - true_vals).abs()  # [B, S]
         exact      = (preds == x0)                  # [B, S]
+        # same, for the corrupted INPUT (the pre-restoration baseline)
+        corr_vals  = ids_to_values(corrupt_ids, categories)
+        corr_dist  = (corr_vals - true_vals).abs()  # [B, S]
+        corr_exact = (corrupt_ids == x0)            # [B, S]
 
         n_seqs_seen += x0.shape[0]
         print(f"\r>> Progress: {n_seqs_seen}/{n_files} sequences", end="", flush=True)
@@ -399,6 +412,7 @@ def evaluate(
         else:
             excl = torch.zeros_like(attn_mask)
         pred_not_nul = preds != _NUL_ID
+        corr_not_nul = corrupt_ids != _NUL_ID
 
         for subset, base_mask in subsets.items():
             for cat_id in _ATTR:
@@ -439,6 +453,15 @@ def evaluate(
                     a['sum_exact'][bi] += exact[pos].sum().item()
                     a['n'][bi]         += pos.sum().item()
 
+                    # corrupted-input baseline over the SAME positions ('all' only)
+                    if subset == 'all':
+                        pos_cd = pos & corr_not_nul
+                        ac = acc_corr['all'][cat_id]
+                        ac['sum_dist'][bi]  += corr_dist[pos_cd].sum().item()
+                        ac['n_dist'][bi]    += pos_cd.sum().item()
+                        ac['sum_exact'][bi] += corr_exact[pos].sum().item()
+                        ac['n'][bi]         += pos.sum().item()
+
         # ---- mistake-sim insertion/deletion metrics --------------------------
         if is_mistake_sim:
             S = x0.shape[1]
@@ -450,6 +473,15 @@ def evaluate(
             # `deleted` (input is NUL), where a NUL prediction scores as exact.
             inserted  = pitch_slot & (x0 == _NUL_ID)           # target: remove this note
             deleted   = pitch_slot & (corrupt_ids == _NUL_ID)  # input: restore this note
+            # A deleted slot whose TARGET is also NUL is an inserted-then-deleted
+            # note (an intentional overlap): the note should genuinely not exist,
+            # so predicting NUL there is CORRECT, not a wrongful deletion. The
+            # "wrongly confirms deletion" (del_nul) and restoration-distance
+            # (del_dist) accounting must therefore look only at REAL deletions
+            # (target is a real pitch); a correct NUL on an inserted-then-deleted
+            # note counts as restored, not nulled. n_deleted and exact accuracy
+            # still span all deletions (a correct NUL scores as exact there).
+            del_real  = deleted & (x0 != _NUL_ID)              # real note to bring back
             kept_ins  = inserted & (preds != _NUL_ID)          # insertion the model failed to flag
             false_nul = pitch_slot & (x0 != _NUL_ID) & (preds == _NUL_ID)  # real note wrongly flagged
 
@@ -460,11 +492,15 @@ def evaluate(
                 md['ins_n'][bi]       += ins_b.sum().item()
                 md['ins_correct'][bi] += (ins_b & ~pred_not_nul).sum().item()
 
-                del_b = deleted & ((t_del >= lo) & (t_del < hi)).unsqueeze(1)
+                in_del_bin = ((t_del >= lo) & (t_del < hi)).unsqueeze(1)
+                del_b  = deleted  & in_del_bin
+                del_rb = del_real & in_del_bin
                 md['del_n'][bi]     += del_b.sum().item()
                 md['del_exact'][bi] += (del_b & exact).sum().item()
-                md['del_nul'][bi]   += (del_b & ~pred_not_nul).sum().item()
-                del_d = del_b & pred_not_nul
+                # wrongly-nulled and restoration-distance: REAL deletions only
+                md['del_real_n'][bi] += del_rb.sum().item()
+                md['del_nul'][bi]   += (del_rb & ~pred_not_nul).sum().item()
+                del_d = del_rb & pred_not_nul
                 md['del_dist_sum'][bi] += dist[del_d].sum().item()
                 md['del_dist_n'][bi]   += del_d.sum().item()
 
@@ -490,36 +526,44 @@ def evaluate(
     print(f"\r>> Done. Evaluated {n_seqs_seen}/{n_files} sequences.          ")
 
     # Aggregate accumulators into clean result dicts
-    results = {}
-    for subset in ('all', 'changed'):
-        results[subset] = {}
-        for cat_id, (attr_name, _) in _ATTR.items():
-            a       = acc[subset][cat_id]
-            n_total  = sum(a['n'])
-            nd_total = sum(a['n_dist'])
-            sd      = sum(a['sum_dist'])
-            se      = sum(a['sum_exact'])
+    def _aggregate(acc_src):
+        """Turn a {subset: {cat_id: accumulator}} into a {subset: {attr: metrics}}
+        result dict (the same shape used for the model's predictions). Iterates
+        whatever subsets the accumulator holds (predicted has all/changed; the
+        corrupted-input accumulator holds 'all' only)."""
+        out = {}
+        for subset in acc_src:
+            out[subset] = {}
+            for cat_id, (attr_name, _) in _ATTR.items():
+                a        = acc_src[subset][cat_id]
+                n_total  = sum(a['n'])
+                nd_total = sum(a['n_dist'])
+                by_t = []
+                for bi in range(n_tbins):
+                    n, nd = a['n'][bi], a['n_dist'][bi]
+                    by_t.append({
+                        't_range':  (_T_EDGES[bi], _T_EDGES[bi + 1]),
+                        'mean_dist': a['sum_dist'][bi] / nd if nd > 0 else float('nan'),
+                        'accuracy':  a['sum_exact'][bi] / n if n > 0 else float('nan'),
+                        'n':         n,
+                    })
+                out[subset][attr_name] = {
+                    'mean_dist': sum(a['sum_dist']) / nd_total if nd_total > 0 else float('nan'),
+                    'accuracy':  sum(a['sum_exact']) / n_total if n_total > 0 else float('nan'),
+                    'n_tokens':  n_total,
+                    'by_t':      by_t,
+                }
+        return out
 
-            by_t = []
-            for bi in range(n_tbins):
-                n, nd = a['n'][bi], a['n_dist'][bi]
-                by_t.append({
-                    't_range':  (_T_EDGES[bi], _T_EDGES[bi + 1]),
-                    'mean_dist': a['sum_dist'][bi] / nd if nd > 0 else float('nan'),
-                    'accuracy':  a['sum_exact'][bi] / n if n > 0 else float('nan'),
-                    'n':         n,
-                })
-
-            results[subset][attr_name] = {
-                'mean_dist': sd / nd_total if nd_total > 0 else float('nan'),
-                'accuracy':  se / n_total if n_total > 0 else float('nan'),
-                'n_tokens':  n_total,
-                'by_t':      by_t,
-            }
+    results = _aggregate(acc)
+    # corrupted-input baseline ('all' only), stored under 'all_corrupted' (same
+    # shape); the aggregate reporting diffs it against the predicted 'all'.
+    results['all_corrupted'] = _aggregate(acc_corr)['all']
 
     if is_mistake_sim:
         n_ins, n_del = sum(md['ins_n']), sum(md['del_n'])
         n_del_dist   = sum(md['del_dist_n'])
+        n_del_real   = sum(md['del_real_n'])
 
         ins_by_t, del_by_t = [], []
         for bi in range(n_tbins):
@@ -530,12 +574,13 @@ def evaluate(
                 'accuracy': md['ins_correct'][bi] / n if n > 0 else float('nan'),
                 'n':        n,
             })
-            n, nd = md['del_n'][bi], md['del_dist_n'][bi]
+            n, nd, nr = md['del_n'][bi], md['del_dist_n'][bi], md['del_real_n'][bi]
             del_by_t.append({
                 't_range':       t_range,
                 'accuracy':      md['del_exact'][bi] / n if n > 0 else float('nan'),
                 'mean_dist':     md['del_dist_sum'][bi] / nd if nd > 0 else float('nan'),
-                'pred_nul_rate': md['del_nul'][bi] / n if n > 0 else float('nan'),
+                'wrongly_nul_rate':  md['del_nul'][bi] / n  if n  > 0 else float('nan'),
+                'real_del_nul_rate': md['del_nul'][bi] / nr if nr > 0 else float('nan'),
                 'n':             n,
             })
 
@@ -550,7 +595,23 @@ def evaluate(
                 'n_deleted':     n_del,
                 'accuracy':      sum(md['del_exact']) / n_del if n_del > 0 else float('nan'),
                 'mean_dist':     sum(md['del_dist_sum']) / n_del_dist if n_del_dist > 0 else float('nan'),
-                'pred_nul_rate': sum(md['del_nul']) / n_del if n_del > 0 else float('nan'),
+                # wrongly_nul_rate: fraction of ALL deletions that were REAL notes
+                # the model wrongly left deleted (predicted NUL when a real pitch
+                # should have been restored). Inserted-then-deleted notes (target
+                # NUL) are NOT counted here -- predicting NUL for them is correct.
+                'wrongly_nul_rate': sum(md['del_nul']) / n_del if n_del > 0 else float('nan'),
+                # restored_rate = 1 - wrongly_nul_rate: fraction of deletions the
+                # model did NOT wrongly confirm -- real notes brought back to a
+                # pitch PLUS inserted-then-deleted notes correctly kept gone.
+                'restored_rate': (n_del - sum(md['del_nul'])) / n_del if n_del > 0 else float('nan'),
+                # real_del_nul_rate: of the REAL notes that were deleted (target
+                # is a real pitch), the fraction the model left as NUL. Same
+                # numerator as wrongly_nul_rate, but the denominator is only the
+                # real deletions (not all deletions), so this is the "failed to
+                # restore a genuinely-deleted note" rate conditioned on real
+                # deletions. real_del_nul_rate >= wrongly_nul_rate always.
+                'n_real_deleted':    n_del_real,
+                'real_del_nul_rate': sum(md['del_nul']) / n_del_real if n_del_real > 0 else float('nan'),
                 'by_t':          del_by_t,
             },
             'timing': {
@@ -571,96 +632,253 @@ def evaluate(
 # Printing
 # ---------------------------------------------------------------------------
 
-def print_results(results: dict, run_label: str = '') -> None:
-    header = f"  SEMANTIC RECONSTRUCTION QUALITY{f'  [{run_label}]' if run_label else ''}"
+# The printing functions below take a LIST of per-run result dicts and are used
+# for BOTH the per-run output (list of length 1 -> plain values) and the
+# aggregate output (length N -> mean ± std). There is one master function per
+# section, so a metric added here shows up in both places. _ms / _pm switch
+# between "value" and "mean ± std" based on the number of runs.
+
+def _pm(m, s, n, prec=4, plus=False):
+    """Format a precomputed (mean, std) pair: 'mean' for a single run,
+    'mean±std' for several (compact, no surrounding spaces -- for by-t rows).
+    The caller applies any scaling (e.g. *100) to m and s first."""
+    sign = '+' if plus else ''
+    return f"{m:{sign}.{prec}f}" if n <= 1 else f"{m:{sign}.{prec}f}±{s:.{prec}f}"
+
+
+def _ms(vals, prec=4, scale=1.0, plus=False):
+    """Format per-run scalar values: 'mean' for a single run, 'mean ± std' for
+    several (spaced form, for headline metrics). scale multiplies (e.g. 100 for
+    percentages); plus forces a leading sign. NaN in any run propagates (matches
+    the historical top-level aggregate behavior)."""
+    arr = np.asarray(vals, dtype=float) * scale
+    m, s = float(np.mean(arr)), float(np.std(arr))
+    sign = '+' if plus else ''
+    return f"{m:{sign}.{prec}f}" if arr.size <= 1 else f"{m:{sign}.{prec}f} ± {s:.{prec}f}"
+
+
+def _print_attr_block(all_results, subset, attr_name, units):
+    """Per-attribute absolute-metrics block (tokens, mean distance, exact
+    accuracy, and the by-corruption-level-t breakdown) for one subset. Shared by
+    the reconstruction ('all'/'changed') and corrupted-input ('all_corrupted')
+    sections so their layout stays identical."""
+    n = len(all_results)
+    n_tok = sum(r[subset][attr_name]['n_tokens'] for r in all_results)
+    dists = [r[subset][attr_name]['mean_dist'] for r in all_results]
+    accs  = [r[subset][attr_name]['accuracy']  for r in all_results]
+    print(f"\n  {attr_name.upper()}")
+    print(f"    Tokens evaluated : {n_tok:>12,}")
+    print(f"    Mean distance    : {_ms(dists)}  {units}")
+    print(f"    Exact accuracy   : {_ms(accs, prec=2, scale=100)}%")
+    print(f"    By corruption level (t):")
+    for bt in _aggregate_by_t(all_results, lambda r, s=subset, a=attr_name: r[s][a]['by_t']):
+        lo, hi = bt['t_range']
+        if bt['n'] == 0:
+            continue
+        print(f"      t=[{lo:.2f},{min(hi,1.0):.2f})  "
+              f"mean_dist={_pm(bt['mean_dist_mean'], bt['mean_dist_std'], n)}  "
+              f"acc={_pm(bt['accuracy_mean']*100, bt['accuracy_std']*100, n, prec=1)}%  n={bt['n']:,}")
+
+
+def print_reconstruction(all_results, label='') -> None:
+    """Semantic-reconstruction section (model prediction vs. truth) for one run
+    (list length 1: plain values) or an aggregate over runs (length N: mean ±
+    std). Union of the former print_results + print_aggregated."""
+    n = len(all_results)
+    header = f"  SEMANTIC RECONSTRUCTION QUALITY{f'  [{label}]' if label else ''}"
     for subset in ('all', 'changed'):
-        label = 'ALL real tokens' if subset == 'all' else 'CHANGED tokens only'
+        sub_label = 'ALL real tokens' if subset == 'all' else 'CHANGED tokens only'
         print(f"\n{'=' * 64}")
-        print(f"{header}  —  {label}")
+        print(f"{header}  —  {sub_label}")
         print(f"{'=' * 64}")
         for cat_id, (attr_name, units) in _ATTR.items():
-            stats = results[subset][attr_name]
-            print(f"\n  {attr_name.upper()}")
-            print(f"    Tokens evaluated : {stats['n_tokens']:>10,}")
-            print(f"    Mean distance    : {stats['mean_dist']:>10.4f}  {units}")
-            print(f"    Exact accuracy   : {stats['accuracy'] * 100:>9.2f}%")
-            print(f"    By corruption level (t):")
-            for bt in stats['by_t']:
-                lo, hi = bt['t_range']
-                n      = bt['n']
-                if n == 0:
-                    continue
-                print(
-                    f"      t=[{lo:.2f},{min(hi,1.0):.2f})  "
-                    f"mean_dist={bt['mean_dist']:.4f}  "
-                    f"acc={bt['accuracy']*100:.1f}%  "
-                    f"n={n:,}"
-                )
+            _print_attr_block(all_results, subset, attr_name, units)
 
-    ins_del = results.get('ins_del')
-    if ins_del:
-        ins, dele, tim = ins_del['insertion'], ins_del['deletion'], ins_del['timing']
+    if all('ins_del' in r for r in all_results):
         print(f"\n{'=' * 64}")
         print(f"{header}  —  INSERTIONS / DELETIONS")
         print(f"{'=' * 64}")
+        # insertions
+        n_ins   = sum(r['ins_del']['insertion']['n_inserted'] for r in all_results)
+        ins_acc = [r['ins_del']['insertion']['accuracy'] for r in all_results]
         print(f"\n  INSERTIONS (target <NUL>: note should be removed)")
-        print(f"    Inserted notes   : {ins['n_inserted']:>10,}")
-        print(f"    NUL accuracy     : {ins['accuracy'] * 100:>9.2f}%")
-        print(f"    By insertion-rate t:")
-        for bt in ins['by_t']:
+        print(f"    Inserted notes   : {n_ins:>12,}")
+        print(f"    NUL accuracy     : {_ms(ins_acc, prec=2, scale=100)}%")
+        print(f"    By insertion-rate (t):")
+        for bt in _aggregate_by_t(all_results, lambda r: r['ins_del']['insertion']['by_t']):
             lo, hi = bt['t_range']
             if bt['n'] == 0:
                 continue
-            print(f"      t=[{lo:.2f},{min(hi,1.0):.2f})  acc={bt['accuracy']*100:.1f}%  n={bt['n']:,}")
+            print(f"      t=[{lo:.2f},{min(hi,1.0):.2f})  "
+                  f"acc={_pm(bt['accuracy_mean']*100, bt['accuracy_std']*100, n, prec=1)}%  n={bt['n']:,}")
+        # deletions
+        n_del  = sum(r['ins_del']['deletion']['n_deleted'] for r in all_results)
+        n_real = sum(r['ins_del']['deletion']['n_real_deleted'] for r in all_results)
+        del_acc  = [r['ins_del']['deletion']['accuracy']          for r in all_results]
+        del_dist = [r['ins_del']['deletion']['mean_dist']         for r in all_results]
+        del_wnul = [r['ins_del']['deletion']['wrongly_nul_rate']  for r in all_results]
+        del_rnul = [r['ins_del']['deletion']['real_del_nul_rate'] for r in all_results]
         print(f"\n  DELETIONS (input <NUL>: note must be restored)")
-        print(f"    Deleted notes    : {dele['n_deleted']:>10,}")
-        print(f"    Exact accuracy   : {dele['accuracy'] * 100:>9.2f}%")
-        print(f"    Mean distance    : {dele['mean_dist']:>10.4f}  semitones (non-NUL preds)")
-        print(f"    Pred-NUL rate    : {dele['pred_nul_rate'] * 100:>9.2f}%  (wrongly confirms deletion)")
-        print(f"    By deletion-rate t:")
-        for bt in dele['by_t']:
+        print(f"    Deleted notes    : {n_del:>12,}")
+        print(f"    Exact accuracy   : {_ms(del_acc, prec=2, scale=100)}%")
+        print(f"    Mean distance    : {_ms(del_dist)}  semitones (non-NUL preds)")
+        print(f"    Wrongly-NUL rate : {_ms(del_wnul, prec=2, scale=100)}%  (real note left deleted, over ALL deletions)")
+        print(f"    Real-del NUL rate: {_ms(del_rnul, prec=2, scale=100)}%  (of REAL deleted notes, fraction left NUL; n_real={n_real:,})")
+        print(f"    By deletion-rate (t):")
+        for bt in _aggregate_by_t(all_results, lambda r: r['ins_del']['deletion']['by_t']):
             lo, hi = bt['t_range']
             if bt['n'] == 0:
                 continue
-            print(f"      t=[{lo:.2f},{min(hi,1.0):.2f})  acc={bt['accuracy']*100:.1f}%  "
-                  f"mean_dist={bt['mean_dist']:.4f}  pred_nul={bt['pred_nul_rate']*100:.1f}%  n={bt['n']:,}")
+            print(f"      t=[{lo:.2f},{min(hi,1.0):.2f})  "
+                  f"acc={_pm(bt['accuracy_mean']*100, bt['accuracy_std']*100, n, prec=1)}%  "
+                  f"mean_dist={_pm(bt['mean_dist_mean'], bt['mean_dist_std'], n)}  "
+                  f"wrongly_nul={_pm(bt['wrongly_nul_rate_mean']*100, bt['wrongly_nul_rate_std']*100, n, prec=1)}%  "
+                  f"real_del_nul={_pm(bt['real_del_nul_rate_mean']*100, bt['real_del_nul_rate_std']*100, n, prec=1)}%  n={bt['n']:,}")
+        # timing
+        phantom_rate = [r['ins_del']['timing']['phantom_sec_per_kept_insertion'] for r in all_results]
+        lost_rate    = [r['ins_del']['timing']['lost_sec_per_false_nul']         for r in all_results]
+        net_seq      = [r['ins_del']['timing']['net_sec_per_seq']                for r in all_results]
+        phantom_seq  = [r['ins_del']['timing']['phantom_sec_per_seq']            for r in all_results]
+        lost_seq     = [r['ins_del']['timing']['lost_sec_per_seq']               for r in all_results]
+        n_kept  = sum(r['ins_del']['timing']['n_kept_insertions'] for r in all_results)
+        n_false = sum(r['ins_del']['timing']['n_false_nuls']      for r in all_results)
         print(f"\n  TIMING (net effect of insertion/deletion errors)")
-        print(f"    Phantom time     : {tim['phantom_sec_per_kept_insertion']:>10.4f}  s/kept-insertion  "
-              f"(n={tim['n_kept_insertions']:,})")
-        print(f"    Lost time        : {tim['lost_sec_per_false_nul']:>10.4f}  s/false-NUL  "
-              f"(n={tim['n_false_nuls']:,})")
-        print(f"    Net per sequence : {tim['net_sec_per_seq']:>+10.4f}  s  "
-              f"(phantom {tim['phantom_sec_per_seq']:.4f} - lost {tim['lost_sec_per_seq']:.4f}; + = runs long)")
+        print(f"    Phantom time     : {_ms(phantom_rate)}  s/kept-insertion  (n={n_kept:,})")
+        print(f"    Lost time        : {_ms(lost_rate)}  s/false-NUL  (n={n_false:,})")
+        print(f"    Net per sequence : {_ms(net_seq, plus=True)}  s  "
+              f"(phantom {_ms(phantom_seq)} - lost {_ms(lost_seq)}; + = runs long)")
     print(f"\n{'=' * 64}\n")
 
 
-def print_aggregated(all_results: list) -> None:
-    """Print mean ± std across multiple runs."""
+def _improvement_bins(pred_by_t, corr_by_t):
+    """Per-t-bin improvement of the model over the corrupted input, for one run.
+    dist_imp = corrupted - predicted (positive = distance shrunk); acc_imp =
+    predicted - corrupted (positive = accuracy gained). n is the shared
+    accuracy denominator (identical for the two subsets over the same positions).
+    Feed the resulting list to _aggregate_by_t to average over runs."""
+    return [{'t_range': p['t_range'], 'n': p['n'],
+             'dist_imp': c['mean_dist'] - p['mean_dist'],
+             'acc_imp':  p['accuracy'] - c['accuracy']}
+            for p, c in zip(pred_by_t, corr_by_t)]
+
+
+def _aggregate_by_t(all_results, get_bins):
+    """get_bins(r) -> a run's list of per-t-bin dicts. Returns one aggregated
+    dict per bin: every numeric field becomes <field>_mean / <field>_std across
+    runs (NaN bins ignored via nanmean/nanstd), plus t_range and summed n."""
+    per_run = [get_bins(r) for r in all_results]
+    out = []
+    for bi in range(len(per_run[0])):
+        bins_bi = [pr[bi] for pr in per_run]
+        agg = {'t_range': bins_bi[0]['t_range'],
+               'n': sum(b['n'] for b in bins_bi)}
+        for key in bins_bi[0]:
+            if key in ('t_range', 'n'):
+                continue
+            vals = np.array([b[key] for b in bins_bi], dtype=float)
+            if np.all(np.isnan(vals)):
+                agg[f'{key}_mean'] = agg[f'{key}_std'] = float('nan')
+            else:
+                agg[f'{key}_mean'] = float(np.nanmean(vals))
+                agg[f'{key}_std']  = float(np.nanstd(vals))
+        out.append(agg)
+    return out
+
+
+def print_corrupted(all_results, label='') -> None:
+    """Corrupted-input-vs-truth section (the pre-restoration baseline) for one
+    run (list length 1) or an aggregate over runs (length N: mean ± std).
+    Reported for the 'all' subset only -- on 'changed' the corrupted token never
+    equals the truth, so its accuracy is 0 by construction and carries no
+    signal. Shares _print_attr_block with the reconstruction section."""
+    header = f"  CORRUPTED INPUT vs TRUTH{f'  [{label}]' if label else ''}"
     print(f"\n{'=' * 64}")
-    print(f"  AGGREGATE RESULTS  ({len(all_results)} runs)")
-    print(f"{'=' * 64}")
-    for subset in ('all', 'changed'):
-        label = 'ALL real tokens' if subset == 'all' else 'CHANGED tokens only'
-        print(f"\n  [{label}]")
-        for cat_id, (attr_name, units) in _ATTR.items():
-            dists = [r[subset][attr_name]['mean_dist'] for r in all_results]
-            accs  = [r[subset][attr_name]['accuracy']  for r in all_results]
-            print(f"    {attr_name:<12}  "
-                  f"mean_dist = {np.mean(dists):.4f} ± {np.std(dists):.4f}  {units}    "
-                  f"accuracy = {np.mean(accs)*100:.2f} ± {np.std(accs)*100:.2f}%")
+    print(header)
+    print(f"  metrics of the corrupted sequence BEFORE the model (restoration baseline)")
+    print(f"{'=' * 64}  —  ALL real tokens")
+    for cat_id, (attr_name, units) in _ATTR.items():
+        _print_attr_block(all_results, 'all_corrupted', attr_name, units)
+    print(f"\n{'=' * 64}\n")
+
+
+def print_improvement(all_results, label='') -> None:
+    """Improvement (model prediction vs. corrupted input) section for one run
+    (list length 1) or an aggregate over runs (length N: mean ± std), for the
+    'all' subset. Sign convention: POSITIVE = the model made it better.
+    Δaccuracy = predicted - corrupted; Δmean_dist = corrupted - predicted (lower
+    distance is better, so positive means the model shrank it).
+
+    For mistake-sim an INSERTIONS / DELETIONS block follows: insertion NUL
+    accuracy and timing net (the model's ins/del quality), plus -- for
+    completeness -- the deletion restoration rate (fraction NOT wrongly nulled;
+    the corrupted input is all-NUL there), exact accuracy, mean distance, and
+    the real-deletion NUL rate. Deletions/insertions have no substitution-style
+    corrupted baseline to diff against, so these are the model's own metrics."""
+    n = len(all_results)
+    header = f"  IMPROVEMENT (model vs. corrupted input){f'  [{label}]' if label else ''}"
+    print(f"\n{'=' * 64}")
+    print(header)
+    print(f"  + = model improved (acc up / dist down)")
+    print(f"{'=' * 64}  —  ALL real tokens")
+    for cat_id, (attr_name, units) in _ATTR.items():
+        d_imp = [r['all_corrupted'][attr_name]['mean_dist'] - r['all'][attr_name]['mean_dist']
+                 for r in all_results]
+        a_imp = [r['all'][attr_name]['accuracy'] - r['all_corrupted'][attr_name]['accuracy']
+                 for r in all_results]
+        print(f"\n  {attr_name.upper()}")
+        print(f"    Δ mean distance  : {_ms(d_imp, plus=True)}  {units}")
+        print(f"    Δ exact accuracy : {_ms(a_imp, prec=2, scale=100, plus=True)}%")
+        print(f"    By corruption level (t):")
+        for bt in _aggregate_by_t(all_results, lambda r, a=attr_name: _improvement_bins(
+                r['all'][a]['by_t'], r['all_corrupted'][a]['by_t'])):
+            lo, hi = bt['t_range']
+            if bt['n'] == 0:
+                continue
+            print(f"      t=[{lo:.2f},{min(hi,1.0):.2f})  "
+                  f"Δmean_dist={_pm(bt['dist_imp_mean'], bt['dist_imp_std'], n, plus=True)}  "
+                  f"Δacc={_pm(bt['acc_imp_mean']*100, bt['acc_imp_std']*100, n, prec=1, plus=True)}%  n={bt['n']:,}")
 
     if all('ins_del' in r for r in all_results):
-        print(f"\n  [INSERTIONS / DELETIONS]")
-        ins_acc  = [r['ins_del']['insertion']['accuracy']      for r in all_results]
-        del_acc  = [r['ins_del']['deletion']['accuracy']       for r in all_results]
-        del_dist = [r['ins_del']['deletion']['mean_dist']      for r in all_results]
-        del_nul  = [r['ins_del']['deletion']['pred_nul_rate']  for r in all_results]
-        net_sec  = [r['ins_del']['timing']['net_sec_per_seq']  for r in all_results]
-        print(f"    insertion     NUL accuracy = {np.mean(ins_acc)*100:.2f} ± {np.std(ins_acc)*100:.2f}%")
-        print(f"    deletion      accuracy = {np.mean(del_acc)*100:.2f} ± {np.std(del_acc)*100:.2f}%    "
-              f"mean_dist = {np.mean(del_dist):.4f} ± {np.std(del_dist):.4f} semitones    "
-              f"pred_nul = {np.mean(del_nul)*100:.2f} ± {np.std(del_nul)*100:.2f}%")
-        print(f"    timing        net = {np.mean(net_sec):+.4f} ± {np.std(net_sec):.4f} s/seq")
+        n_ins   = sum(r['ins_del']['insertion']['n_inserted'] for r in all_results)
+        n_del   = sum(r['ins_del']['deletion']['n_deleted'] for r in all_results)
+        n_real  = sum(r['ins_del']['deletion']['n_real_deleted'] for r in all_results)
+        ins_acc      = [r['ins_del']['insertion']['accuracy']       for r in all_results]
+        del_restored = [r['ins_del']['deletion']['restored_rate']   for r in all_results]
+        del_acc      = [r['ins_del']['deletion']['accuracy']        for r in all_results]
+        del_dist     = [r['ins_del']['deletion']['mean_dist']       for r in all_results]
+        del_rnul     = [r['ins_del']['deletion']['real_del_nul_rate'] for r in all_results]
+        net_seq      = [r['ins_del']['timing']['net_sec_per_seq']   for r in all_results]
+        print(f"\n{'=' * 64}  —  INSERTIONS / DELETIONS")
+        print(f"  (model ins/del quality; deletions start from all-NUL, so no diff baseline)")
+        print(f"\n  INSERTIONS (target <NUL>: note should be removed)")
+        print(f"    Inserted notes   : {n_ins:>12,}")
+        print(f"    NUL accuracy     : {_ms(ins_acc, prec=2, scale=100)}%")
+        print(f"    By insertion-rate (t):")
+        for bt in _aggregate_by_t(all_results, lambda r: r['ins_del']['insertion']['by_t']):
+            lo, hi = bt['t_range']
+            if bt['n'] == 0:
+                continue
+            print(f"      t=[{lo:.2f},{min(hi,1.0):.2f})  "
+                  f"NUL acc={_pm(bt['accuracy_mean']*100, bt['accuracy_std']*100, n, prec=1)}%  n={bt['n']:,}")
+        print(f"\n  DELETIONS (input <NUL>: note must be restored)")
+        print(f"    Deleted notes    : {n_del:>12,}")
+        print(f"    Restored         : {_ms(del_restored, prec=2, scale=100)}%  (not wrongly nulled)")
+        print(f"    Exact accuracy   : {_ms(del_acc, prec=2, scale=100)}%")
+        print(f"    Mean distance    : {_ms(del_dist)}  semitones (non-NUL preds)")
+        print(f"    Real-del NUL rate: {_ms(del_rnul, prec=2, scale=100)}%  (of REAL deleted notes, left NUL; n_real={n_real:,})")
+        print(f"    By deletion-rate (t):")
+        for bt in _aggregate_by_t(all_results, lambda r: r['ins_del']['deletion']['by_t']):
+            lo, hi = bt['t_range']
+            if bt['n'] == 0:
+                continue
+            # restored = 1 - wrongly_nul (deterministic per run, so same std)
+            print(f"      t=[{lo:.2f},{min(hi,1.0):.2f})  "
+                  f"restored={_pm((1-bt['wrongly_nul_rate_mean'])*100, bt['wrongly_nul_rate_std']*100, n, prec=1)}%  "
+                  f"acc={_pm(bt['accuracy_mean']*100, bt['accuracy_std']*100, n, prec=1)}%  "
+                  f"mean_dist={_pm(bt['mean_dist_mean'], bt['mean_dist_std'], n)}  "
+                  f"real_del_nul={_pm(bt['real_del_nul_rate_mean']*100, bt['real_del_nul_rate_std']*100, n, prec=1)}%  n={bt['n']:,}")
+        print(f"\n  TIMING")
+        print(f"    Net per sequence : {_ms(net_seq, plus=True)}  s  (+ = runs long)")
     print(f"\n{'=' * 64}\n")
 
 
@@ -696,10 +914,14 @@ def save_results(results: dict, output_dir: Path) -> None:
     with open(output_dir / 'results.json', 'w') as f:
         json.dump(_nan_to_none(results), f, indent=2)
 
+    # subsets present in this result dict (predicted + corrupted-input twins)
+    subsets = [s for s in ('all', 'changed', 'all_corrupted', 'changed_corrupted')
+               if s in results]
+
     with open(output_dir / 'summary.csv', 'w', newline='') as f:
         writer = csv.writer(f)
         writer.writerow(['subset', 'attribute', 'mean_dist', 'accuracy', 'n_tokens'])
-        for subset in ('all', 'changed'):
+        for subset in subsets:
             for _, (attr_name, _) in _ATTR.items():
                 s = results[subset][attr_name]
                 writer.writerow([subset, attr_name,
@@ -708,7 +930,7 @@ def save_results(results: dict, output_dir: Path) -> None:
     with open(output_dir / 'by_t_summary.csv', 'w', newline='') as f:
         writer = csv.writer(f)
         writer.writerow(['subset', 'attribute', 't_lo', 't_hi', 'mean_dist', 'accuracy', 'n'])
-        for subset in ('all', 'changed'):
+        for subset in subsets:
             for _, (attr_name, _) in _ATTR.items():
                 for bt in results[subset][attr_name]['by_t']:
                     lo, hi = bt['t_range']
@@ -837,12 +1059,15 @@ def save_aggregate(all_results: list, output_dir: Path) -> None:
     handled separately by save_confusion_average)."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    # predicted + corrupted-input subsets, whichever are present
+    agg_subsets = [s for s in ('all', 'changed', 'all_corrupted', 'changed_corrupted')
+                   if s in all_results[0]]
     with open(output_dir / 'aggregate_summary.csv', 'w', newline='') as f:
         writer = csv.writer(f)
         writer.writerow(['subset', 'attribute',
                           'mean_dist_mean', 'mean_dist_std',
                           'accuracy_mean',  'accuracy_std'])
-        for subset in ('all', 'changed'):
+        for subset in agg_subsets:
             for _, (attr_name, _) in _ATTR.items():
                 dists = [r[subset][attr_name]['mean_dist'] for r in all_results]
                 accs  = [r[subset][attr_name]['accuracy']  for r in all_results]
@@ -850,23 +1075,53 @@ def save_aggregate(all_results: list, output_dir: Path) -> None:
                                   np.mean(dists), np.std(dists),
                                   np.mean(accs),  np.std(accs)])
 
+    # improvement (model vs. corrupted input), 'all' subset; + = model better
+    if 'all_corrupted' in all_results[0]:
+        with open(output_dir / 'aggregate_improvement.csv', 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['subset', 'attribute',
+                             'dist_improvement_mean', 'dist_improvement_std',
+                             'accuracy_improvement_mean', 'accuracy_improvement_std'])
+            for _, (attr_name, _) in _ATTR.items():
+                d_imp = [r['all_corrupted'][attr_name]['mean_dist'] - r['all'][attr_name]['mean_dist']
+                         for r in all_results]
+                a_imp = [r['all'][attr_name]['accuracy'] - r['all_corrupted'][attr_name]['accuracy']
+                         for r in all_results]
+                writer.writerow(['all', attr_name,
+                                 np.mean(d_imp), np.std(d_imp),
+                                 np.mean(a_imp), np.std(a_imp)])
+
+    # by corruption level t, per subset -- predicted all/changed plus the
+    # corrupted-input 'all' baseline (same by_t structure).
+    byt_subsets = ['all', 'changed'] + (['all_corrupted'] if 'all_corrupted' in all_results[0] else [])
     with open(output_dir / 'aggregate_by_t_summary.csv', 'w', newline='') as f:
         writer = csv.writer(f)
         writer.writerow(['subset', 'attribute', 't_lo', 't_hi',
                           'mean_dist_mean', 'mean_dist_std',
                           'accuracy_mean',  'accuracy_std', 'n_total'])
-        for subset in ('all', 'changed'):
+        for subset in byt_subsets:
             for _, (attr_name, _) in _ATTR.items():
-                n_bands = len(all_results[0][subset][attr_name]['by_t'])
-                for bi in range(n_bands):
-                    band0  = all_results[0][subset][attr_name]['by_t'][bi]
-                    lo, hi = band0['t_range']
-                    dists  = [r[subset][attr_name]['by_t'][bi]['mean_dist'] for r in all_results]
-                    accs   = [r[subset][attr_name]['by_t'][bi]['accuracy']  for r in all_results]
-                    n_tot  = sum(r[subset][attr_name]['by_t'][bi]['n'] for r in all_results)
+                for bt in _aggregate_by_t(all_results,
+                                          lambda r, s=subset, a=attr_name: r[s][a]['by_t']):
+                    lo, hi = bt['t_range']
                     writer.writerow([subset, attr_name, lo, hi,
-                                     np.mean(dists), np.std(dists),
-                                     np.mean(accs),  np.std(accs), n_tot])
+                                     bt['mean_dist_mean'], bt['mean_dist_std'],
+                                     bt['accuracy_mean'],  bt['accuracy_std'], bt['n']])
+
+    # improvement (model - corrupted) by corruption level t, 'all' subset
+    if 'all_corrupted' in all_results[0]:
+        with open(output_dir / 'aggregate_improvement_by_t.csv', 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['subset', 'attribute', 't_lo', 't_hi',
+                             'dist_improvement_mean', 'dist_improvement_std',
+                             'accuracy_improvement_mean', 'accuracy_improvement_std', 'n_total'])
+            for _, (attr_name, _) in _ATTR.items():
+                for bt in _aggregate_by_t(all_results, lambda r, a=attr_name: _improvement_bins(
+                        r['all'][a]['by_t'], r['all_corrupted'][a]['by_t'])):
+                    lo, hi = bt['t_range']
+                    writer.writerow(['all', attr_name, lo, hi,
+                                     bt['dist_imp_mean'], bt['dist_imp_std'],
+                                     bt['acc_imp_mean'],  bt['acc_imp_std'], bt['n']])
 
     if all('ins_del' in r for r in all_results):
         with open(output_dir / 'aggregate_ins_del.csv', 'w', newline='') as f:
@@ -877,6 +1132,19 @@ def save_aggregate(all_results: list, output_dir: Path) -> None:
                 for k in keys:
                     vals = [r['ins_del'][group][k] for r in all_results]
                     writer.writerow([group, k, np.mean(vals), np.std(vals)])
+
+        # ins/del by-rate-t breakdown, aggregated over runs
+        with open(output_dir / 'aggregate_ins_del_by_t.csv', 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['group', 't_lo', 't_hi', 'metric', 'mean', 'std', 'n_total'])
+            for group, metrics in (('insertion', ('accuracy',)),
+                                    ('deletion', ('accuracy', 'mean_dist', 'wrongly_nul_rate', 'real_del_nul_rate'))):
+                for bt in _aggregate_by_t(all_results,
+                                          lambda r, g=group: r['ins_del'][g]['by_t']):
+                    lo, hi = bt['t_range']
+                    for m in metrics:
+                        writer.writerow([group, lo, hi, m,
+                                         bt[f'{m}_mean'], bt[f'{m}_std'], bt['n']])
 
     print(f">> Saved aggregate results to {output_dir}")
 
@@ -1116,7 +1384,12 @@ def main() -> None:
         )
         all_results.append(results)
         all_conf_matrices.append(conf_matrices)
-        print_results(results, run_label=f"run {i + 1}/{args.runs}")
+        # per-run output: same master functions as the aggregate, given a
+        # single-run list (so they print plain values, not mean ± std).
+        run_tag = f"run {i + 1}/{args.runs}"
+        print_reconstruction([results], run_tag)
+        print_corrupted([results], run_tag)
+        print_improvement([results], run_tag)
 
         run_dir = output_root / f'run_{i + 1}' if args.runs > 1 else output_root
         save_results(results, run_dir)
@@ -1133,7 +1406,9 @@ def main() -> None:
                 flat["runs/ins_del/insertion/accuracy"]      = ins['accuracy']
                 flat["runs/ins_del/deletion/accuracy"]       = dele['accuracy']
                 flat["runs/ins_del/deletion/mean_dist"]      = dele['mean_dist']
-                flat["runs/ins_del/deletion/pred_nul_rate"]  = dele['pred_nul_rate']
+                flat["runs/ins_del/deletion/wrongly_nul_rate"]  = dele['wrongly_nul_rate']
+                flat["runs/ins_del/deletion/restored_rate"]  = dele['restored_rate']
+                flat["runs/ins_del/deletion/real_del_nul_rate"] = dele['real_del_nul_rate']
                 flat["runs/ins_del/timing/phantom_sec_per_seq"] = tim['phantom_sec_per_seq']
                 flat["runs/ins_del/timing/lost_sec_per_seq"]    = tim['lost_sec_per_seq']
                 flat["runs/ins_del/timing/net_sec_per_seq"]     = tim['net_sec_per_seq']
@@ -1145,7 +1420,12 @@ def main() -> None:
     save_confusion_average(avg_conf, output_root / 'confusion_avg', len(all_conf_matrices))
 
     if args.runs > 1:
-        print_aggregated(all_results)
+        # aggregate output: the same master functions given the full run list,
+        # so they print mean ± std across runs.
+        agg_tag = f"aggregate of {args.runs} runs"
+        print_reconstruction(all_results, agg_tag)
+        print_corrupted(all_results, agg_tag)
+        print_improvement(all_results, agg_tag)
         save_aggregate(all_results, output_root / 'aggregate')
 
     if log:
@@ -1159,7 +1439,8 @@ def main() -> None:
                     import matplotlib.pyplot as plt
                     plt.close(fig)
         if args.runs > 1:
-            for subset in ('all', 'changed'):
+            # predicted all/changed + corrupted-input 'all' baseline
+            for subset in ('all', 'changed', 'all_corrupted'):
                 for attr_name in ('pitch', 'velocity', 'duration', 'time_shift'):
                     dists = [r[subset][attr_name]['mean_dist'] for r in all_results]
                     accs  = [r[subset][attr_name]['accuracy']  for r in all_results]
@@ -1167,9 +1448,20 @@ def main() -> None:
                     agg[f"agg/{subset}/{attr_name}/mean_dist_std"]  = float(np.std(dists))
                     agg[f"agg/{subset}/{attr_name}/accuracy_mean"]  = float(np.mean(accs))
                     agg[f"agg/{subset}/{attr_name}/accuracy_std"]   = float(np.std(accs))
+            # improvement: model minus corrupted input, 'all' subset (+ = model better)
+            for attr_name in ('pitch', 'velocity', 'duration', 'time_shift'):
+                d_imp = [r['all_corrupted'][attr_name]['mean_dist'] - r['all'][attr_name]['mean_dist']
+                         for r in all_results]
+                a_imp = [r['all'][attr_name]['accuracy'] - r['all_corrupted'][attr_name]['accuracy']
+                         for r in all_results]
+                agg[f"agg/improvement/all/{attr_name}/dist_mean"]     = float(np.mean(d_imp))
+                agg[f"agg/improvement/all/{attr_name}/dist_std"]      = float(np.std(d_imp))
+                agg[f"agg/improvement/all/{attr_name}/accuracy_mean"] = float(np.mean(a_imp))
+                agg[f"agg/improvement/all/{attr_name}/accuracy_std"]  = float(np.std(a_imp))
             if all('ins_del' in r for r in all_results):
                 for group, key in (('insertion', 'accuracy'), ('deletion', 'accuracy'),
-                                   ('deletion', 'mean_dist'), ('deletion', 'pred_nul_rate'),
+                                   ('deletion', 'mean_dist'), ('deletion', 'wrongly_nul_rate'),
+                                   ('deletion', 'restored_rate'), ('deletion', 'real_del_nul_rate'),
                                    ('timing', 'net_sec_per_seq')):
                     vals = [r['ins_del'][group][key] for r in all_results]
                     agg[f"agg/ins_del/{group}/{key}_mean"] = float(np.mean(vals))

@@ -705,7 +705,7 @@ def main() -> None:
             print_results_aligned(results, run_label=f"run {i + 1}/{args.runs}")
             save_results_aligned(results, run_dir)
         else:
-            test_lib.print_results(results, run_label=f"run {i + 1}/{args.runs}")
+            test_lib.print_reconstruction([results], f"run {i + 1}/{args.runs}")
             test_lib.save_results(results, run_dir)
 
         if log:
@@ -735,7 +735,7 @@ def main() -> None:
             print_aggregated_aligned(all_results)
             save_aggregate_aligned(all_results, output_root / 'aggregate')
         else:
-            test_lib.print_aggregated(all_results)
+            test_lib.print_reconstruction(all_results, f"aggregate of {args.runs} runs")
             test_lib.save_aggregate(all_results, output_root / 'aggregate')
 
     if log:
