@@ -56,10 +56,14 @@ class TrainConfig:
   gradient_checkpointing: bool = True
   # Data augmentation (train loader only): per-sequence pitch shift, velocity
   # shift, and time dilation applied to the clean input before corruption. See
-  # dataloader.augment_batch. augment_opts overrides the per-augmentation
-  # toggles / ranges (None -> all three on at default ranges).
+  # dataloader.augment_batch. `augment` is the master toggle; the three
+  # per-augmentation flags select which are active (edit them here or via the
+  # --no_*_aug CLI flags). All enabled by default. The active set is recorded
+  # in wandb and appended to the checkpoint filename as e.g. `augs=pvt`.
   augment: bool = True
-  augment_opts: dict = None
+  augment_pitch: bool = True
+  augment_velocity: bool = True
+  augment_time: bool = True
   # ------------------------------------------------------------------------
   # staticmethod prevents Python's descriptor protocol from turning class-attribute functions into
   # bound methods. Without it, `train_config.corruptor` evaluates to a method bound to train_config,
@@ -80,6 +84,31 @@ def _corruptor_run_label(train_config):
   if train_config.corruptor_sub_variant is not None:
     parts.append(train_config.corruptor_sub_variant)
   return "_".join(parts)
+
+
+def _augment_flags(train_config):
+  """(pitch, velocity, time) booleans -- each augmentation is active only when
+  the master `augment` toggle AND its own per-augmentation flag are True."""
+  on = train_config.augment
+  return (on and train_config.augment_pitch,
+          on and train_config.augment_velocity,
+          on and train_config.augment_time)
+
+
+def _augment_opts(train_config):
+  """The dict forwarded to dataloader.augment_batch: maps the three
+  per-augmentation flags to augment_batch's kwarg names."""
+  p, v, t = _augment_flags(train_config)
+  return {"pitch_shift": p, "velocity_shift": v, "time_dilation": t}
+
+
+def _augment_tag(train_config):
+  """Compact label of the ACTIVE augmentations for wandb + checkpoint names:
+  'augs=pvt' (pitch/velocity/time), 'augs=pt', 'augs=none', etc."""
+  p, v, t = _augment_flags(train_config)
+  chars = ("p" if p else "") + ("v" if v else "") + ("t" if t else "")
+  return f"augs={chars or 'none'}"
+
 
 def main(train_config, model_config, model_size,
          train_set="./data/aria-packed/train.npy",
@@ -114,7 +143,11 @@ def main(train_config, model_config, model_size,
         "weight_decay":  train_config.weight_decay,
         "use_amp":       train_config.use_amp,
         "gradient_checkpointing": train_config.gradient_checkpointing,
-        "augment":       train_config.augment,
+        "augment":          train_config.augment,
+        "augment_pitch":    _augment_flags(train_config)[0],
+        "augment_velocity": _augment_flags(train_config)[1],
+        "augment_time":     _augment_flags(train_config)[2],
+        "augment_tag":      _augment_tag(train_config),
         "vocab_size":    tokenizer.VOCAB_SIZE,
         # mistake-sim corruption hyper-parameters (file-level constants in
         # mistake_sim_corruptors.py); logged only when they apply.
@@ -168,10 +201,16 @@ def main(train_config, model_config, model_size,
   val_dataset   = dataloader.SymbolicMusicDataset(validation_set)
 
   # Data augmentation is TRAINING-ONLY: on for the train loader, off for val
-  # (validation must score the un-augmented data). train_config.augment toggles
-  # the whole thing; augment_opts (if set) selects the individual augmentations.
-  if train_config.augment:
-    print(">> Data augmentation: ON  (pitch shift / velocity shift / time dilation, train only)")
+  # (validation must score the un-augmented data). The master `augment` toggle
+  # plus the three per-augmentation flags select which are active; _augment_opts
+  # maps them to augment_batch's kwargs.
+  augment_opts = _augment_opts(train_config)
+  if train_config.augment and any(augment_opts.values()):
+    print(f">> Data augmentation: ON  [{_augment_tag(train_config)}]  "
+          f"(pitch={augment_opts['pitch_shift']} velocity={augment_opts['velocity_shift']} "
+          f"time={augment_opts['time_dilation']}; train only)")
+  else:
+    print(">> Data augmentation: OFF")
   train_loader = dataloader.SymbolicMusicDataloader(
         train_dataset,
         batch_size=train_config.batch_size,
@@ -183,7 +222,7 @@ def main(train_config, model_config, model_size,
         corruptor_variant=train_config.corruptor_variant,
         corruptor_sub_variant=train_config.corruptor_sub_variant,
         augment=train_config.augment,
-        augment_opts=train_config.augment_opts,
+        augment_opts=augment_opts,
         device=device,   # augment + corrupt on the GPU, not CPU
     )
 
@@ -327,17 +366,20 @@ def main(train_config, model_config, model_size,
         "epoch_steps": global_step,
       }, step=epoch)
 
-    # Save model after each epoch. Path: ./saved_models/<size>/<corruptor[_variant[_sub_variant]]>/DIT_epoch=N_val=L.pt
+    # Save model after each epoch. Path: ./saved_models/<size>/<corruptor[_variant[_sub_variant]]>/DIT_epoch=N_val=L_augs=pvt.pt
     # `train_config.corruptor.__name__` works because staticmethod unwraps to the bare function on access.
     # Mistake-sim checkpoints additionally embed the corruption hyper-parameters
     # (_icap=..._dcap=..._slope=...) in the filename; the test scripts parse the
-    # name and warn if the current file-level constants don't match.
+    # name and warn if the current file-level constants don't match. The
+    # `_augs=...` suffix records which data augmentations were active in training
+    # (bookkeeping only -- eval never augments, so nothing parses it back).
     save_dir = Path(f"./saved_models/{model_size}/{_corruptor_run_label(train_config)}")
     save_dir.mkdir(parents=True, exist_ok=True)
     hp_suffix = (mistake_sim_corruptors.hyperparam_suffix()
                  if train_config.corruptor is mistake_sim_corruptors.MistakeSimCorruptionV1
                  else "")
-    save_path = save_dir / f"DIT_epoch={epoch}_val={val_loss:.4f}{hp_suffix}.pt"
+    aug_suffix = f"_{_augment_tag(train_config)}"
+    save_path = save_dir / f"DIT_epoch={epoch}_val={val_loss:.4f}{hp_suffix}{aug_suffix}.pt"
     torch.save(model.state_dict(), save_path)
 
   if log:
@@ -382,8 +424,14 @@ if __name__ == '__main__':
   parser.add_argument('--no_wandb',            action='store_true',
                       help='Disable wandb logging even if USE_WANDB=True')
   parser.add_argument('--no_augment',          action='store_true',
-                      help='Disable training-time data augmentation (pitch/velocity '
-                           'shift + time dilation). Augmentation is ON by default.')
+                      help='Disable ALL training-time data augmentation. Augmentation '
+                           'is ON by default (all three below active).')
+  parser.add_argument('--no_pitch_aug',        action='store_true',
+                      help='Disable only the pitch-shift augmentation.')
+  parser.add_argument('--no_velocity_aug',     action='store_true',
+                      help='Disable only the velocity-shift augmentation.')
+  parser.add_argument('--no_time_aug',         action='store_true',
+                      help='Disable only the time-dilation augmentation.')
   parser.add_argument('--train_set', type=str, default="./data/aria-packed/train.npy",
                       help='Training data: packed .npy or a folder of token .txt files '
                            '(default: ./data/aria-packed/train.npy)')
@@ -401,6 +449,9 @@ if __name__ == '__main__':
     use_amp              = not args.no_amp,
     gradient_checkpointing = not args.no_grad_checkpoint,
     augment              = not args.no_augment,
+    augment_pitch        = not args.no_pitch_aug,
+    augment_velocity     = not args.no_velocity_aug,
+    augment_time         = not args.no_time_aug,
   )
   train_config.corruptor = _CORRUPTORS[args.corruptor]
   train_config.corruptor_variant = args.corruptor_variant
