@@ -31,7 +31,7 @@
 #   saved_models/tiny/MistakeSimCorruptionV1/<ckpt>.pt          (linear subs)
 #   saved_models/tiny/MistakeSimCorruptionV1_mask/<ckpt>.pt     (subs H-matched to masking)
 #   saved_models/tiny/MistakeSimCorruptionV1_uniform/<ckpt>.pt  (subs H-matched to uniform)
-CKPT="saved_models/tiny/MistakeSimCorruptionV1_uniform/DIT_epoch=10_val=1.2474_icap=0.5_dcap=0.5_slope=-1.pt" 
+CKPT="saved_models/tiny/MistakeSimCorruptionV1_uniform/DIT_epoch=10_val=1.4573_icap=0.5_dcap=0.5_slope=-1_augs=pvt.pt" 
 
 # Optional extra flags passed straight to test.py (leave empty for defaults):
 EXTRA_ARGS=()

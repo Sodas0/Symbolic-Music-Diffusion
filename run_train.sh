@@ -7,7 +7,7 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=6
 #SBATCH --mem=80G
-#SBATCH --time=0-48:00:00
+#SBATCH --time=0-36:00:00 
 
 cd /nfs/guille/eecs_research/soundbendor/ianT/SymbolicMusicDiffusion/project
 
