@@ -28,7 +28,7 @@ MASK_IDs	= tokenizer.MASK_IDs # mask order: pitch, velocity, duration, time-shif
 # ---------------------------------------------------------------------------
 def augment_batch(batch, attention_mask,
                   pitch_shift=True, velocity_shift=True, time_dilation=True,
-                  pitch_range=5, velocity_range=5, dilation=0.1):
+                  pitch_range=12, velocity_range=2, dilation=0.1):
     """Per-sequence musical data augmentation on a CLEAN [B, S] token batch.
 
     Each sequence gets ONE independent random transform of each enabled kind

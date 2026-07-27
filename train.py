@@ -410,6 +410,9 @@ if __name__ == '__main__':
                       help='Optional corruptor sub-variant; forwarded as match=... when set '
                            '(e.g. mask, uniform for D2; mask, uniform for D3PMGaussianCorruption '
                            'to H-match its schedule -- leave unset for D3PM linear-beta). '
+                           'For MistakeSimCorruptionV1 this defaults to "linear_transition" '
+                           '(reparametrizes the substitution schedule so P(transition) ~= t_val) '
+                           'when left unset; pass mask/uniform to H-match the schedule instead. '
                            'Note: do NOT set --corruptor_variant for D3PMGaussianCorruption '
                            '(it has no variant arg). Default: None.')
   parser.add_argument('--epochs',        type=int,   default=TrainConfig.epochs)
@@ -456,6 +459,16 @@ if __name__ == '__main__':
   train_config.corruptor = _CORRUPTORS[args.corruptor]
   train_config.corruptor_variant = args.corruptor_variant
   train_config.corruptor_sub_variant = args.corruptor_sub_variant
+  # MistakeSimCorruptionV1 now defaults its substitution schedule to the
+  # linear-transition reparametrization (match="linear_transition", so
+  # P(transition) ~= t_val) whenever no sub-variant is given -- this replaces the
+  # old raw linear-beta (match=None) schedule as the mistake-sim default. Pass
+  # --corruptor_sub_variant {mask,uniform} to H-match instead. Set before main()
+  # so the checkpoint label / wandb run pick up the "_linear_transition" tag.
+  # Other corruptors keep their match=None default and are unaffected.
+  if (train_config.corruptor is mistake_sim_corruptors.MistakeSimCorruptionV1
+      and train_config.corruptor_sub_variant is None):
+    train_config.corruptor_sub_variant = "linear_transition"
 
   if args.no_wandb:
     USE_WANDB = False

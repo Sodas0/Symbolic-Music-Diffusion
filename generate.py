@@ -85,9 +85,10 @@ _CORRUPTOR_OVERRIDES = {
     "d2_mask":      "GaussianCorruptionDenseBase_D2_mask",
     "d2_uniform":   "GaussianCorruptionDenseBase_D2_uniform",
     "og":                  "OGDiscreteGaussianCorruption",
-    "mistake_sim":         "MistakeSimCorruptionV1",
-    "mistake_sim_mask":    "MistakeSimCorruptionV1_mask",
-    "mistake_sim_uniform": "MistakeSimCorruptionV1_uniform",
+    "mistake_sim":                   "MistakeSimCorruptionV1",
+    "mistake_sim_linear_transition": "MistakeSimCorruptionV1_linear_transition",
+    "mistake_sim_mask":              "MistakeSimCorruptionV1_mask",
+    "mistake_sim_uniform":           "MistakeSimCorruptionV1_uniform",
 }
 
 

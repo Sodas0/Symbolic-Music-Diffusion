@@ -18,3 +18,4 @@ data/aria-midi-v1-deduped-ext.tar.gz
 /data/aria-standardized/
 /data/aria-text/
 /data/piano-synmist-master/
+*.wav

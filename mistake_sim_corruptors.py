@@ -89,7 +89,7 @@ _D3PM_T = 1000                 # number of diffusion timesteps (upstream uses 10
 _D3PM_BETA_START = 1e-5        # linear beta start (see "low-end resolution" note above;
                                # 1e-4 is the DDPM/D3PM-standard, raise to it for exact
                                # upstream reproduction of the match=None schedule)
-_D3PM_BETA_STOP = 0.02         # linear beta stop
+_D3PM_BETA_STOP = 0.001         # linear beta stop (D3PM original is 0.02)
 _D3PM_TRANSITION_BANDS = None  # None -> full band (K-1); upstream default-when-unset
 _D3PM_CACHE: dict = {}
 _D3PM_EMP_CACHE: dict = {}     # cached empirical per-category priors (from the .npz)
@@ -227,28 +227,43 @@ def _solve_d3pm_timestep(match, cat, device, n_tval=1001):
     key = (match, int(cat), str(device), int(n_tval))
     if key in _D3PM_SOLVE_CACHE:
         return _D3PM_SOLVE_CACHE[key]
+    
+    if match == "linear_transition": # match transition probabilities to t vals
+         # Reparametrize t -> timestep by inverting the P(transition) curve rather
+        # than an H curve. Stays entirely on `device`: P_trans is a pure kernel
+        # property (no empirical prior needed), so there is no numpy / CPU round
+        # trip. Like the mask/uniform branches, this solve is one-time and cached.
+        
+        starts, maxs = _d3pm_category_bounds() 
+        K = maxs[cat] - starts[cat] + 1 # re-derive K
 
-    emp = _load_empirical_priors()
-    p = emp["p"][cat]
-    K = len(p)
-
-    # D3PM's own H-curve under the empirical prior, monotone ~0 -> H_data.
-    H_d3pm = d3pm_entropy_curve(K, device, prior=p).cpu().numpy()       # [T]
-    H_mono = np.maximum.accumulate(H_d3pm)                             # enforce monotone for interp
-
-    # Reference target curve (also empirical): mask = t*H_data; uniform = table.
-    tval = np.linspace(0.0, 1.0, n_tval)
-    if match == "mask":
-        H_target = tval * emp["H_Y_per_cat"][cat]
-    elif match == "uniform":
-        H_target = np.interp(tval, emp["t_grid"], emp["H_uniform_table"][:, cat])
+        Qbar = _get_d3pm_cumulative(K, device)                              # [T, K, K]
+        P_trans = torch.cummax(1.0 - torch.einsum('tii->t', Qbar) / K, dim=0).values # [T] for each t the avg probability of transition = 1 -  avg prob of self transition, which is found via the diagonal.
+        tval = torch.linspace(0.0, 1.0, n_tval, device=device)             # [n_tval] set of cached t-vals to retrieve from later. 
+        step = torch.searchsorted(P_trans, tval).clamp_(0, _D3PM_T - 1)      # [n_tval] for each of our targets 't' get the smallest index where 't' > P_trans. That index = the transition matrix we want for that t, so then we cache it.
+        _D3PM_SOLVE_CACHE[key] = step
     else:
-        raise ValueError(f"match must be 'mask' or 'uniform', got {match!r}")
+        emp = _load_empirical_priors()
+        p = emp["p"][cat]
+        K = len(p)
 
-    # Invert the (monotone) D3PM H-curve to find the matching timestep per t_val.
-    tsteps = np.round(np.interp(H_target, H_mono, np.arange(H_mono.shape[0]))).astype(np.int64) # We interpolate for style-points, this gets rounded off later to one of the discrete set of transition matracies available.
-    step = torch.tensor(tsteps, dtype=torch.long, device=device)       # [n_tval] in {0..T-1}
-    _D3PM_SOLVE_CACHE[key] = step
+        # D3PM's own H-curve under the empirical prior, monotone ~0 -> H_data.
+        H_d3pm = d3pm_entropy_curve(K, device, prior=p).cpu().numpy()       # [T]
+        H_mono = np.maximum.accumulate(H_d3pm)                             # enforce monotone for interp
+
+        # Reference target curve (also empirical): mask = t*H_data; uniform = table.
+        tval = np.linspace(0.0, 1.0, n_tval)
+        if match == "mask":
+            H_target = tval * emp["H_Y_per_cat"][cat]
+        elif match == "uniform":
+            H_target = np.interp(tval, emp["t_grid"], emp["H_uniform_table"][:, cat])
+        else:
+            raise ValueError(f"match must be 'mask' or 'uniform', got {match!r}")
+
+        # Invert the (monotone) D3PM H-curve to find the matching timestep per t_val.
+        tsteps = np.round(np.interp(H_target, H_mono, np.arange(H_mono.shape[0]))).astype(np.int64) # We interpolate for style-points, this gets rounded off later to one of the discrete set of transition matracies available.
+        step = torch.tensor(tsteps, dtype=torch.long, device=device)       # [n_tval] in {0..T-1}
+        _D3PM_SOLVE_CACHE[key] = step
     return step
 
 
@@ -368,7 +383,7 @@ def clean_insertions(seq, preserve_timing=True):
     return out
 
 
-def _apply_insertion_mistakes(batch, valid, cat_idx, t_vals, timeshift_mode="0"):
+def _apply_insertion_mistakes(batch, valid, cat_idx, t_ins, timeshift_mode="0"):
     """Insert whole mistake notes at random note slots, rebuilding the batch.
 
     Assumes each sequence is contiguous [pitch, vel, dur, shift] tuples starting
@@ -400,11 +415,12 @@ def _apply_insertion_mistakes(batch, valid, cat_idx, t_vals, timeshift_mode="0")
     starts, maxs = _d3pm_category_bounds()
 
     # 1. Determine how many insertions each sequence gets: one coin flip per
-    #    valid pitch token, at P = the insertion-rate t_val, so the count
-    #    scales with the valid (non-buffer) sequence length.
+    #    valid pitch token, at P = the insertion-rate `t_ins` (a [B] per-sequence
+    #    rate the caller slices from its own layout), so the count scales with the
+    #    valid (non-buffer) sequence length.
     sel = valid & (cat_idx == 0)
     insert_rng = torch.rand(B, S, device=dev)
-    insert_thresh = (t_vals[:, 4]).unsqueeze(1)   # [B, 1]; col 4 = insertion rate
+    insert_thresh = t_ins.reshape(-1, 1)          # [B, 1] per-sequence insertion rate
     n_ins = (INSERTION_RATE_CAP
              * (sel & (insert_rng < insert_thresh)).sum(1)).round().long()   # [B] insertions per sequence
 
@@ -583,6 +599,14 @@ def _apply_insertion_mistakes(batch, valid, cat_idx, t_vals, timeshift_mode="0")
     return batch, corrupt_batch, valid, cat_idx, corruption_mask
 
 
+# ██    ██ ███████ ██████  ███████ ██  ██████  ███    ██      ██ 
+# ██    ██ ██      ██   ██ ██      ██ ██    ██ ████   ██     ███ 
+# ██    ██ █████   ██████  ███████ ██ ██    ██ ██ ██  ██      ██ 
+#  ██  ██  ██      ██   ██      ██ ██ ██    ██ ██  ██ ██      ██ 
+#   ████   ███████ ██   ██ ███████ ██  ██████  ██   ████      ██ 
+                                                               
+                                                               
+
 def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None,
                            distribution_slope=None):
     """
@@ -657,7 +681,7 @@ def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None,
     # (see _apply_insertion_mistakes for the step-by-step). Everything the
     # sections below index against comes back re-aligned.
     batch, corrupt_batch, valid, cat_idx, corruption_mask = _apply_insertion_mistakes(
-        batch, valid, cat_idx, t_vals)
+        batch, valid, cat_idx, t_vals[:, 4])            # col 4 = insertion rate
 
     # Deletions
     sel = valid & (cat_idx == 0) # applys only to the pitch catagory
@@ -696,4 +720,104 @@ def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None,
 # substitution levels + the insertion rate (col 4) + the deletion rate (col 5).
 # Read into ModelConfig.corrupt_dims by the train/test scripts.
 MistakeSimCorruptionV1.corruption_dimensions = 6
+
+             
+# ██    ██ ███████ ██████  ███████ ██  ██████  ███    ██     ██████  
+# ██    ██ ██      ██   ██ ██      ██ ██    ██ ████   ██          ██ 
+# ██    ██ █████   ██████  ███████ ██ ██    ██ ██ ██  ██      █████  
+#  ██  ██  ██      ██   ██      ██ ██ ██    ██ ██  ██ ██     ██      
+#   ████   ███████ ██   ██ ███████ ██  ██████  ██   ████     ███████ 
+                                                                   
+                                                                       
+
+def MistakeSimCorruptionV2(batch, attention_masks, t_val=None):
+        
+    B = batch.shape[0]
+    starts, maxs = _d3pm_category_bounds()
+    category_starts = torch.tensor(starts, device=batch.device)
+    category_maxs = torch.tensor(maxs, device=batch.device)
+    Ks = [m - s + 1 for s, m in zip(starts, maxs)]
+    ncat = category_starts.numel()*2 + 2 # *2 for sample width catagories +2 for insertions and deletions (ncat = noise catagories)
+
+    cat_idx = (torch.bucketize(batch, category_starts, right=True) - 1).clamp_(min=0)
+    min_bounds = category_starts[cat_idx]
+    max_bounds = category_maxs[cat_idx]
+    valid = attention_masks.bool() & (batch >= min_bounds) & (batch <= max_bounds) # Note: we assume here that no mistakes (null pitches) have been introduced prior to this
+
+    # 1. Per-(sample, dim) conditioning t_vals. Layout (10 dims):
+    #    [p_pitch, p_vel, p_dur, p_shift, std_pitch, std_vel, std_dur, std_shift,
+    #     insert, delete] -- per-category values first (4 substitution
+    #    PROBABILITIES at 0-3, then 4 substitution STDs at 4-7, so the std for
+    #    category c sits at 4+c), then the GLOBAL fields insert/delete at 8-9.
+    #    Keeping the two globals at the tail lets model.py split conditioning into
+    #    per-category groups + a global tail from corrupt_dims alone (n_groups =
+    #    dims // n_cat, n_global = dims % n_cat). When t_val is None (training)
+    #    every dim is sampled U(0,1); the gated-Gaussian mixture makes the
+    #    substitution rate linear in p, so no schedule/match reparametrization is
+    #    needed (unlike V1).
+    if t_val is None:
+        t_vals = torch.rand(B, ncat, device=batch.device)
+    else:
+        t_vals = torch.as_tensor(t_val, dtype=torch.float32, device=batch.device)
+        if t_vals.dim() == 2 and t_vals.shape[0] == B and t_vals.shape[1] == ncat:
+            t_vals = t_vals.contiguous()
+        else:
+            t_vals = t_vals.reshape(1, -1).expand(B, ncat).contiguous()
+    
+    # 2. Apply insertions and deletions (the global fields, at the tail 8-9)
+    # Insertions: rebuild the sequences with mistake notes at random note slots
+    # (see _apply_insertion_mistakes for the step-by-step). Everything the
+    # sections below index against comes back re-aligned.
+    batch, corrupt_batch, valid, cat_idx, corruption_mask = _apply_insertion_mistakes(
+        batch, valid, cat_idx, t_vals[:, 8])            # col 8 = insertion rate
+
+    # Deletions
+    sel = valid & (cat_idx == 0) # applys only to the pitch catagory
+    # u ~ U(0,1) at every position; AND-ing with `sel` below means only valid pitch
+    # positions can ever qualify for deletion. P(delete) = the deletion-rate t_val.
+    delete_rng = torch.rand(B, batch.shape[1], device=batch.device)
+    delete_thresh = (DELETION_RATE_CAP * t_vals[:, 9]).unsqueeze(1)  # [B, 1]; col 9 = deletion rate (effective = cap * t)
+    delete_positions = sel & (delete_rng < delete_thresh)
+    b_del_pos, s_del_pos = delete_positions.nonzero(as_tuple=True)
+    corrupt_batch[b_del_pos, s_del_pos] = tokenizer.MISTAKE_ID
+    valid = valid & ~delete_positions # We don't want to substitute deleted notes
+
+    # 3. Substitutions: for each valid position an independent Bernoulli(p_c)
+    #    gate (p_c = t_vals[:, c]) decides whether a Gaussian jump is APPLIED;
+    #    applied positions move by std = t_vals[:, 4+c] * Ks[c] tokens, rounded to
+    #    the nearest token and clamped into the category. `p` = how often a
+    #    substitution is attempted, `std` = how far it moves (independent knobs,
+    #    no cumulative kernel / schedule). std=0 is a true no-op, so P(actual
+    #    change) = p only once std is wide enough that jumps rarely round to 0,
+    #    and -> 0 as std -> 0 -- the same "operation probability" reading as the
+    #    insert/delete rates. Written to corrupt_batch only; target keeps GT.
+    S = batch.shape[1]
+    for c, K in enumerate(Ks):
+        p_c   = t_vals[:, c].unsqueeze(1)              # [B, 1] P(substitute) for category c
+        std_c = (t_vals[:, 4 + c] * K).unsqueeze(1)    # [B, 1] jump std (index 4+c), in tokens
+        sel   = valid & (cat_idx == c)
+        gate  = sel & (torch.rand(B, S, device=batch.device) < p_c)   # [B, S] per-position Bernoulli
+        bi, si = gate.nonzero(as_tuple=True) # get indcies of values to be changed
+        if bi.numel() == 0: # if there are no positions to corrupt
+            continue
+        x0    = corrupt_batch[bi, si]
+        delta = torch.randn(bi.numel(), device=batch.device) * std_c[bi, 0]   # sample from Gaussian N(0, std_c) for each selected position (note: low std means few or no actual change)
+        new   = torch.round(x0.float() + delta).long().clamp(int(starts[c]), int(maxs[c])) 
+        corrupt_batch[bi, si] = new
+
+    return batch, corrupt_batch, corruption_mask, t_vals
+    
+
+
+
+
+MistakeSimCorruptionV2.corruption_dimensions = 10
+
+
+
+
+
+
+
+
 

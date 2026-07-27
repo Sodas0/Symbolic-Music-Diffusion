@@ -477,13 +477,21 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
     # corrupt_dims=4: PAD->0, pitch->1, vel->2, dur->3, ts->4 (no-op clamp; id_categories is already in 0..4).
     cats = self.id_categories[indices].clamp(max=self.corrupt_dims)        # [B, S]
     batch_idx = torch.arange(B, device=indices.device).unsqueeze(-1)       # [B, 1]
-    # Grab the correct c_embedding for each position's catagory to get the right embedding for each position in the sequence.
-    c = c_per_cat[batch_idx, cats]                                         # [B, S, cond_dim]
 
-    n_token_cats = int(self.id_categories.max())          # 4
-    if self.corrupt_dims > n_token_cats:                  # no-op for the 4-dim corruptors
-        extra = c_per_cat[:, n_token_cats + 1:].sum(dim=1, keepdim=True)  # [B, 1, cond] insert+delete slots
-        c = c + extra * (cats > 0).unsqueeze(-1)          # add to every non-PAD position
+    # Conditioning layout: assumes that every multiple of n_cats means there are more
+    # fields embed to per-catagory tokens. Remainder fields get embedded globlly
+    # and so global embeds are implicitly limited to 3.
+    n_cat = int(self.id_categories.max())                 # 4 content categories
+    n_groups = self.corrupt_dims // n_cat                 # per-category conditioning groups
+    non_pad = (cats > 0).unsqueeze(-1)                     # [B, S, 1]
+    c = c_per_cat[batch_idx, cats]                                       # each token takes its category's group-0 slot (PAD -> slot 0)
+    for g in range(1, n_groups):                                         # for each extra per-category group (e.g. std)
+        slot = cats + g * n_cat                                          # this group's slot for each token (n_cat past group 0)
+        grp  = c_per_cat[batch_idx, slot]                                # gather that slot's embedding per token -> [B, S, cond]
+        c    = c + grp * non_pad                                         # add it in; * non_pad zeros out PAD tokens
+    if self.corrupt_dims > n_groups * n_cat:                             # if any global fields are left over (insert/delete)
+        extra = c_per_cat[:, n_groups * n_cat + 1:].sum(dim=1, keepdim=True)  # sum those trailing global slots -> [B, 1, cond]
+        c = c + extra * non_pad                                          # add the globals to every non-PAD token
 
     rotary_cos_sin = self.rotary_emb(x)
 

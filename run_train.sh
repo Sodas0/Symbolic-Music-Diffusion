@@ -20,16 +20,18 @@ source /nfs/guille/eecs_research/soundbendor/ianT/miniconda/bin/activate /nfs/gu
 #   2 = D3PM Gaussian, H-matched to masking
 #   3 = D3PM Gaussian, H-matched to uniform
 #   4 = OG DiscreteGaussian (add-and-clamp, sigma ~ U(0, width/2))
-#   5 = Mistake-sim (insert/delete/substitute; native linear-beta substitutions)
+#   5 = Mistake-sim (insert/delete/substitute; linear-transition substitutions -- DEFAULT)
 #   6 = Mistake-sim, substitutions H-matched to masking
 #   7 = Mistake-sim, substitutions H-matched to uniform
 # NOTE: D3PMGaussianCorruption has no --corruptor_variant (only the optional
 #       --corruptor_sub_variant {mask,uniform}); do not pass --corruptor_variant.
-# NOTE: for MistakeSimCorruptionV1 the sub-variant H-matches only the four
-#       SUBSTITUTION kernels (pitch/vel/dur/shift, t_val dims 0-3); the
-#       insertion / deletion rates (dims 4-5) are raw probabilities and have no
-#       entropy schedule to match. Trains a corrupt_dims=6 model (automatic).
-RUN=7 
+# NOTE: for MistakeSimCorruptionV1 the sub-variant selects the SUBSTITUTION
+#       schedule for the four kernels (pitch/vel/dur/shift, t_val dims 0-3): it
+#       defaults to "linear_transition" (P(transition) ~= t_val; injected in
+#       train.py), or mask/uniform to H-match. The insertion / deletion rates
+#       (dims 4-5) are raw probabilities with no schedule to match. Trains a
+#       corrupt_dims=6 model (automatic).
+RUN=5
 
 if [ "$RUN" -eq 1 ]; then
     # D3PM Gaussian — native linear-beta schedule
@@ -51,7 +53,10 @@ elif [ "$RUN" -eq 4 ]; then
     python -u train.py \
         --corruptor OGDiscreteGaussianCorruption
 elif [ "$RUN" -eq 5 ]; then
-    # Mistake-sim — native linear-beta substitution schedule
+    # Mistake-sim — linear-transition substitution schedule (P(transition) ~= t).
+    # DEFAULT: with no --corruptor_sub_variant, train.py sets
+    # match="linear_transition" for MistakeSimCorruptionV1 (checkpoints tagged
+    # ..._linear_transition). Add --corruptor_sub_variant mask/uniform to override.
     python -u train.py \
         --corruptor MistakeSimCorruptionV1
 elif [ "$RUN" -eq 6 ]; then
