@@ -51,7 +51,12 @@ class ModelConfig:
   n_heads: int
   scale_by_sigma: bool = True
   dropout: float = 0.1
-  corrupt_dims: int = 4
+  # Conditioning layout (set from a corruptor's `corruption_dimensions = (cond_groups,
+  # cond_global)`): `cond_groups` per-category conditioning values (each spans the
+  # n_cat token categories) + `cond_global` sequence-wide values. The flat t_val
+  # width the model expects is cond_groups*n_cat + cond_global.
+  cond_groups: int = 1
+  cond_global: int = 0
 
 
 #Params:
@@ -407,11 +412,8 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
     super().__init__()
     self.config = config
     self.vocab_size = vocab_size
-    self.corrupt_dims = config.model.corrupt_dims 
-
     self.vocab_embed = EmbeddingLayer(config.model.hidden_size,
                                       vocab_size)
-    self.sigma_map = TimestepEmbedder(config.model.cond_dim)
     self.rotary_emb = Rotary(
       config.model.hidden_size // config.model.n_heads)
 
@@ -439,6 +441,23 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
                          build_category_table(vocab_size),
                          persistent=False)
 
+    # --- conditioning: per-token corruption levels -> adaLN vector -------------
+    # A corruptor declares (cond_groups, cond_global): `cond_groups` per-category
+    # values (each spanning the n_cat token categories) followed by `cond_global`
+    # sequence-wide values, so the flat t_val width is cond_groups*n_cat + cond_global.
+    self.n_cat       = int(self.id_categories.max())                   # 4 token content categories
+    self.cond_groups = config.model.cond_groups
+    self.cond_global = config.model.cond_global
+    self.corrupt_dims = self.cond_groups * self.n_cat + self.cond_global   # flat t_val width
+    # Project each token's conditioning scalars (its category's group values +
+    # the globals) to cond_dim for adaLN. Distinct input slots keep every field
+    # identifiable -- no summing -- so e.g. insert vs delete (or prob vs std)
+    # can't be swapped without changing the conditioning.
+    self.cond_proj = nn.Sequential(
+        nn.Linear(self.cond_groups + self.cond_global, config.model.cond_dim),
+        nn.SiLU(),
+        nn.Linear(config.model.cond_dim, config.model.cond_dim))
+
     # Gradient checkpointing toggle. When True (and the module is in train mode),
     # DIT.forward wraps each DDiTBlock call in torch.utils.checkpoint, which
     # discards the block's internal activations after forward and re-runs the
@@ -459,39 +478,24 @@ class DIT(nn.Module): # Diffusion Transformer (DIT)
 
   def forward(self, indices, sigma, attention_mask, prediction_mask = None):
     x = self.vocab_embed(indices)
-    B = sigma.shape[0]
+    B, S = indices.shape
     if sigma.shape[1] != self.corrupt_dims:
-      raise ValueError("sigma is the wrong shape")
-    sigma = sigma.reshape(B, self.corrupt_dims)                            # [B, corrupt_dims]
-    # prepend a zero PAD slot internally so callers don't have to construct one.
-    # Caller-facing sigma stays [B, corrupt_dims]; PAD-position conditioning is silu(TE(0)).
-    pad_slot = torch.zeros(B, 1, device=sigma.device, dtype=sigma.dtype)
-    sigma = torch.cat([pad_slot, sigma], dim=1)                            # [B, corrupt_dims + 1]
-    c_per_cat = self.sigma_map(sigma.reshape(-1))                          # [B*(corrupt_dims+1), cond_dim]
-    c_per_cat = F.silu(c_per_cat).reshape(B, self.corrupt_dims + 1, -1)    # +1 internal slot for PAD
+      raise ValueError(f"sigma has width {tuple(sigma.shape)}, expected [B, {self.corrupt_dims}]")
+    sigma = sigma.reshape(B, self.corrupt_dims).float()                   # [B, corrupt_dims] flat t_vals
 
-    # get catagory of each token, then clamp into at most corruption dimensions. Ie. if corrupt_dims = 1, then we don't want 4 catagories, we want 1.
-    # clamp upper bound is self.corrupt_dims (largest valid slot index) instead of
-    # corrupt_dims - 1, because slot 0 is PAD and the K user slots live at indices 1..K.
-    # corrupt_dims=1: PAD->0, every real category->1 (the single user-controlled slot).
-    # corrupt_dims=4: PAD->0, pitch->1, vel->2, dur->3, ts->4 (no-op clamp; id_categories is already in 0..4).
-    cats = self.id_categories[indices].clamp(max=self.corrupt_dims)        # [B, S]
-    batch_idx = torch.arange(B, device=indices.device).unsqueeze(-1)       # [B, 1]
-
-    # Conditioning layout: assumes that every multiple of n_cats means there are more
-    # fields embed to per-catagory tokens. Remainder fields get embedded globlly
-    # and so global embeds are implicitly limited to 3.
-    n_cat = int(self.id_categories.max())                 # 4 content categories
-    n_groups = self.corrupt_dims // n_cat                 # per-category conditioning groups
-    non_pad = (cats > 0).unsqueeze(-1)                     # [B, S, 1]
-    c = c_per_cat[batch_idx, cats]                                       # each token takes its category's group-0 slot (PAD -> slot 0)
-    for g in range(1, n_groups):                                         # for each extra per-category group (e.g. std)
-        slot = cats + g * n_cat                                          # this group's slot for each token (n_cat past group 0)
-        grp  = c_per_cat[batch_idx, slot]                                # gather that slot's embedding per token -> [B, S, cond]
-        c    = c + grp * non_pad                                         # add it in; * non_pad zeros out PAD tokens
-    if self.corrupt_dims > n_groups * n_cat:                             # if any global fields are left over (insert/delete)
-        extra = c_per_cat[:, n_groups * n_cat + 1:].sum(dim=1, keepdim=True)  # sum those trailing global slots -> [B, 1, cond]
-        c = c + extra * non_pad                                          # add the globals to every non-PAD token
+    # Build each token's conditioning vector, then project to cond_dim for adaLN.
+    cats    = self.id_categories[indices]                                # [B, S]  token category, 0 = PAD
+    non_pad = (cats > 0).unsqueeze(-1)                                   # [B, S, 1]
+    cat0    = (cats - 1).clamp(min=0)                                    # [B, S]  0-indexed category (PAD -> 0, zeroed below)
+    parts = []
+    for g in range(self.cond_groups):                                    # each per-category group (prob, std, ...)
+      idx = g * self.n_cat + cat0                                        # [B, S]  this token's flat slot for group g
+      parts.append(torch.gather(sigma, 1, idx).unsqueeze(-1))            # [B, S, 1]  that group's value for the token's category
+    if self.cond_global:                                                 # sequence-wide globals (insert/delete): same for every token
+      glob = sigma[:, self.cond_groups * self.n_cat:]                    # [B, cond_global]
+      parts.append(glob.unsqueeze(1).expand(B, S, self.cond_global))     # [B, S, cond_global]
+    vec = torch.cat(parts, dim=-1)                                       # [B, S, cond_groups + cond_global]
+    c   = self.cond_proj(vec) * non_pad                                  # [B, S, cond_dim];  PAD -> 0
 
     rotary_cos_sin = self.rotary_emb(x)
 

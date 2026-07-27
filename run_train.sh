@@ -23,6 +23,7 @@ source /nfs/guille/eecs_research/soundbendor/ianT/miniconda/bin/activate /nfs/gu
 #   5 = Mistake-sim (insert/delete/substitute; linear-transition substitutions -- DEFAULT)
 #   6 = Mistake-sim, substitutions H-matched to masking
 #   7 = Mistake-sim, substitutions H-matched to uniform
+#   8 = Mistake-sim V2 (decoupled gated-Gaussian: per-category prob + std, plus insert/delete)
 # NOTE: D3PMGaussianCorruption has no --corruptor_variant (only the optional
 #       --corruptor_sub_variant {mask,uniform}); do not pass --corruptor_variant.
 # NOTE: for MistakeSimCorruptionV1 the sub-variant selects the SUBSTITUTION
@@ -31,7 +32,7 @@ source /nfs/guille/eecs_research/soundbendor/ianT/miniconda/bin/activate /nfs/gu
 #       train.py), or mask/uniform to H-match. The insertion / deletion rates
 #       (dims 4-5) are raw probabilities with no schedule to match. Trains a
 #       corrupt_dims=6 model (automatic).
-RUN=5
+RUN=8 
 
 if [ "$RUN" -eq 1 ]; then
     # D3PM Gaussian — native linear-beta schedule
@@ -69,8 +70,13 @@ elif [ "$RUN" -eq 7 ]; then
     python -u train.py \
         --corruptor MistakeSimCorruptionV1 \
         --corruptor_sub_variant uniform
+elif [ "$RUN" -eq 8 ]; then
+    # Mistake-sim V2 — decoupled gated-Gaussian substitutions (per-category prob +
+    # std) plus insert/delete. No sub-variant (nothing to H-match).
+    python -u train.py \
+        --corruptor MistakeSimCorruptionV2
 else
-    echo "ERROR: RUN must be 1-7 (got '$RUN')" >&2
+    echo "ERROR: RUN must be 1-8 (got '$RUN')" >&2
     exit 1
 fi
 

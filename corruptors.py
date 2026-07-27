@@ -104,7 +104,7 @@ def MaskingCorruption(batch, attention_masks, t_val=None):
 
 # number of t_val dimensions this corruptor conditions on; read into
 # ModelConfig.corrupt_dims by the train/test scripts
-MaskingCorruption.corruption_dimensions = 4
+MaskingCorruption.corruption_dimensions = (1, 0)   # (n_cat_groups, n_global)
 
 def UniformCorruption(batch, attention_masks, t_val=None):
     # Replaces tokens with a uniformly random token from the same attribute category
@@ -175,7 +175,7 @@ def UniformCorruption(batch, attention_masks, t_val=None):
     # fills the prediction_mask slot -- every position is scored.
     return batch, corrupt_batch, None, corruption_amounts
 
-UniformCorruption.corruption_dimensions = 4
+UniformCorruption.corruption_dimensions = (1, 0)   # (n_cat_groups, n_global)
 
 
 def HarmonyCorruption(batch):

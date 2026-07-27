@@ -28,6 +28,7 @@
 # Checkpoint to evaluate (paste the path here). Recognized corruptor labels
 # include the gaussian/mask/uniform kernels and the mistake-sim corruptor with
 # its substitution-schedule variants, e.g.:
+#   saved_models/tiny/MistakeSimCorruptionV2/<ckpt>.pt                    (V2 decoupled gated-Gaussian mixture)
 #   saved_models/tiny/MistakeSimCorruptionV1_linear_transition/<ckpt>.pt  (DEFAULT: P(transition) ~= t)
 #   saved_models/tiny/MistakeSimCorruptionV1_mask/<ckpt>.pt               (subs H-matched to masking)
 #   saved_models/tiny/MistakeSimCorruptionV1_uniform/<ckpt>.pt            (subs H-matched to uniform)

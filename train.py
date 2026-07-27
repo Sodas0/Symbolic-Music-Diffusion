@@ -134,7 +134,8 @@ def main(train_config, model_config, model_size,
         "hidden_size":   model_config.hidden_size,
         "n_blocks":      model_config.n_blocks,
         "n_heads":       model_config.n_heads,
-        "corrupt_dims":  model_config.corrupt_dims,
+        "cond_groups":   model_config.cond_groups,
+        "cond_global":   model_config.cond_global,
         "epochs":        train_config.epochs,
         "batch_size":    train_config.batch_size,
         "accum_steps":   train_config.accum_steps,
@@ -393,6 +394,7 @@ _CORRUPTORS = {
   'MaskingCorruption':            corruptors.MaskingCorruption,
   'UniformCorruption':            corruptors.UniformCorruption,
   'MistakeSimCorruptionV1':       mistake_sim_corruptors.MistakeSimCorruptionV1,
+  'MistakeSimCorruptionV2':       mistake_sim_corruptors.MistakeSimCorruptionV2,
 }
 
 if __name__ == '__main__':
@@ -478,7 +480,8 @@ if __name__ == '__main__':
   # attribute (4 for the per-category kernels, 6 for mistake-sim, which adds
   # insertion/deletion rates). `replace` returns a copy so the shared PRESETS
   # entry is never mutated.
+  _cond_groups, _cond_global = train_config.corruptor.corruption_dimensions
   model_config = replace(model_lib.PRESETS[args.model_size],
-                         corrupt_dims=train_config.corruptor.corruption_dimensions)
+                         cond_groups=_cond_groups, cond_global=_cond_global)
   main(train_config, model_config, args.model_size,
        train_set=args.train_set, validation_set=args.val_set)

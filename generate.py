@@ -89,6 +89,7 @@ _CORRUPTOR_OVERRIDES = {
     "mistake_sim_linear_transition": "MistakeSimCorruptionV1_linear_transition",
     "mistake_sim_mask":              "MistakeSimCorruptionV1_mask",
     "mistake_sim_uniform":           "MistakeSimCorruptionV1_uniform",
+    "mistake_sim_v2":                "MistakeSimCorruptionV2",
 }
 
 
@@ -317,6 +318,17 @@ def _detect_kernel(corruption_label: str, match_arg: str):
     # PAD structure (compaction leaves PAD tails). 'compact_nul' makes the
     # sampler strip NUL-pitch notes from each x0 prediction first -- the
     # kernel's input contract is contiguous real-note tuples + PAD tail.
+    if corruption_label.startswith("MistakeSimCorruptionV2"):
+        # V2 gated-Gaussian mixture: no match/sub-variant. All 10 t_val dims
+        # (prob x4, std x4, insert, delete) anneal together via the shared t_vec.
+        return {
+            'renoise_fn': lambda idx, attn, tv: msc.MistakeSimCorruptionV2(
+                idx, (idx != tokenizer.PAD_ID).float(), t_val=tv)[1],
+            't_start': 1.0,
+            'tag': "ancestral-mistake-v2",
+            'desc': "MistakeSim(V2, gated-gaussian)",
+            'compact_nul': True,
+        }
     if corruption_label.startswith("MistakeSimCorruptionV1"):
         detected = (corruption_label[len("MistakeSimCorruptionV1_"):]
                     if corruption_label.startswith("MistakeSimCorruptionV1_") else None)
@@ -455,10 +467,14 @@ def main() -> None:
     # derived from the detected kernel's corruptor (each declares its width via
     # the corruption_dimensions attribute -- see train.py). No kernel -> the
     # 4-dim per-category default. `replace` copies the shared preset.
-    n_corrupt_dims = (msc.MistakeSimCorruptionV1.corruption_dimensions
-                      if corruption_label.startswith("MistakeSimCorruptionV1") else 4)
+    if corruption_label.startswith("MistakeSimCorruptionV2"):
+        _cg, _cgl = msc.MistakeSimCorruptionV2.corruption_dimensions
+    elif corruption_label.startswith("MistakeSimCorruptionV1"):
+        _cg, _cgl = msc.MistakeSimCorruptionV1.corruption_dimensions
+    else:
+        _cg, _cgl = 1, 0
     cfg = dataclasses.replace(model_lib.PRESETS[args.model_size],
-                              corrupt_dims=n_corrupt_dims)
+                              cond_groups=_cg, cond_global=_cgl)
     model = model_lib.DIT(SimpleNamespace(model=cfg), tokenizer.VOCAB_SIZE)
     model.load_state_dict(torch.load(args.checkpoint, map_location=device))
     model = model.to(device).eval()

@@ -46,6 +46,7 @@ _CORRUPTORS = {
     'MaskingCorruption':            corruptors.MaskingCorruption,
     'UniformCorruption':            corruptors.UniformCorruption,
     'MistakeSimCorruptionV1':       mistake_sim_corruptors.MistakeSimCorruptionV1,
+    'MistakeSimCorruptionV2':       mistake_sim_corruptors.MistakeSimCorruptionV2,
 }
 
 
@@ -87,7 +88,10 @@ def _detect_corruptor(corruption_label: str):
         return (corruptors.MaskingCorruption, None, None)
     if corruption_label == "UniformCorruption":
         return (corruptors.UniformCorruption, None, None)
-    # Mistake-sim: optional sub-variant (mask/uniform) H-matches the four
+    # Mistake-sim V2: gated-Gaussian mixture, no sub-variant.
+    if corruption_label.startswith("MistakeSimCorruptionV2"):
+        return (mistake_sim_corruptors.MistakeSimCorruptionV2, None, None)
+    # Mistake-sim V1: optional sub-variant (mask/uniform) H-matches the four
     # substitution kernels (dims 0-3); insertion/deletion rates are unaffected.
     if corruption_label.startswith("MistakeSimCorruptionV1"):
         sub = (corruption_label[len("MistakeSimCorruptionV1_"):]
@@ -1353,8 +1357,9 @@ def main() -> None:
     # preset instead of mutating the shared entry. This must match the width
     # the checkpoint was trained with -- guaranteed when the corruptor is
     # auto-detected from the checkpoint directory.
+    _cond_groups, _cond_global = corruptor.corruption_dimensions
     model_config = dataclasses.replace(model_lib.PRESETS[args.model_size],
-                                       corrupt_dims=corruptor.corruption_dimensions)
+                                       cond_groups=_cond_groups, cond_global=_cond_global)
     dit = model_lib.DIT(SimpleNamespace(model=model_config), tokenizer.VOCAB_SIZE)
     dit.load_state_dict(torch.load(args.checkpoint, map_location=device))
     dit = dit.to(device)

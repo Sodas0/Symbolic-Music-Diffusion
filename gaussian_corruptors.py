@@ -118,7 +118,7 @@ def OGDiscreteGaussianCorruption(batch, attention_masks, t_val=None):
 
 # number of t_val dimensions this corruptor conditions on; read into
 # ModelConfig.corrupt_dims by the train/test scripts
-OGDiscreteGaussianCorruption.corruption_dimensions = 4
+OGDiscreteGaussianCorruption.corruption_dimensions = (1, 0)   # (n_cat_groups, n_global)
 
 
 def solve_std(t):
@@ -362,7 +362,7 @@ def GaussianCorruptionDenseBase(batch, attention_masks, variant = "D1", match = 
     #                     used to derive σ via solve_std; this is the t the model conditions on
     return batch, corrupt_batch, None, time_step
 
-GaussianCorruptionDenseBase.corruption_dimensions = 4
+GaussianCorruptionDenseBase.corruption_dimensions = (1, 0)   # (n_cat_groups, n_global)
 
 
 # ---------------------------------------------------------------------------
@@ -665,7 +665,7 @@ def D3PMGaussianCorruption(batch, attention_masks, match=None, t_val=None):
 
     return batch, corrupt_batch, None, t_vals
 
-D3PMGaussianCorruption.corruption_dimensions = 4
+D3PMGaussianCorruption.corruption_dimensions = (1, 0)   # (n_cat_groups, n_global)
 
 
 def print_d3pm_transition_matrices(t_from, t_to, kind="raw", category=0,

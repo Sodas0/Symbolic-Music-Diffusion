@@ -719,7 +719,7 @@ def MistakeSimCorruptionV1(batch, attention_masks, match=None, t_val=None,
 # number of t_val dimensions this corruptor conditions on: the 4 per-category
 # substitution levels + the insertion rate (col 4) + the deletion rate (col 5).
 # Read into ModelConfig.corrupt_dims by the train/test scripts.
-MistakeSimCorruptionV1.corruption_dimensions = 6
+MistakeSimCorruptionV1.corruption_dimensions = (1, 2)   # (n_cat_groups, n_global): 1 sub level/category + insert, delete
 
              
 # ██    ██ ███████ ██████  ███████ ██  ██████  ███    ██     ██████  
@@ -811,7 +811,7 @@ def MistakeSimCorruptionV2(batch, attention_masks, t_val=None):
 
 
 
-MistakeSimCorruptionV2.corruption_dimensions = 10
+MistakeSimCorruptionV2.corruption_dimensions = (2, 2)   # (n_cat_groups, n_global): prob+std/category + insert, delete
 
 
 

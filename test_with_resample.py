@@ -154,7 +154,7 @@ def evaluate_resample(
     pitches, NUL column = deleted notes).
     """
     model.eval()
-    is_mistake_sim = corruptor is mistake_sim_corruptors.MistakeSimCorruptionV1
+    is_mistake_sim = corruptor in (mistake_sim_corruptors.MistakeSimCorruptionV1, mistake_sim_corruptors.MistakeSimCorruptionV2)
 
     dataset = dataloader.SymbolicMusicDataset(test_dir)
     loader  = dataloader.SymbolicMusicDataloader(
@@ -630,7 +630,7 @@ def main() -> None:
         corruptor, corruptor_variant, corruptor_sub_variant = detected
         print(f">> Corruptor (auto from '{corruption_label}'): {corruptor.__name__}  "
               f"variant={corruptor_variant}  sub_variant={corruptor_sub_variant}")
-    is_mistake_sim = corruptor is mistake_sim_corruptors.MistakeSimCorruptionV1
+    is_mistake_sim = corruptor in (mistake_sim_corruptors.MistakeSimCorruptionV1, mistake_sim_corruptors.MistakeSimCorruptionV2)
     # warn if the checkpoint's embedded corruption hyper-parameters (filename
     # suffix from train.py) differ from the current file-level constants
     if is_mistake_sim:
@@ -668,8 +668,9 @@ def main() -> None:
         )
         print(f">> wandb: {wandb.run.url}")
 
+    _cond_groups, _cond_global = corruptor.corruption_dimensions
     model_config = dataclasses.replace(model_lib.PRESETS[args.model_size],
-                                       corrupt_dims=corruptor.corruption_dimensions)
+                                       cond_groups=_cond_groups, cond_global=_cond_global)
     dit = model_lib.DIT(SimpleNamespace(model=model_config), tokenizer.VOCAB_SIZE)
     dit.load_state_dict(torch.load(args.checkpoint, map_location=device))
     dit = dit.to(device)

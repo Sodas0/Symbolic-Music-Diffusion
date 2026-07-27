@@ -29,6 +29,7 @@
 # Checkpoints to evaluate, one path per line (order = run order).
 # Mistake-sim checkpoints are supported too, incl. the entropy-matched
 # substitution variants -- uncomment / paste their paths once trained:
+#     "saved_models/tiny/MistakeSimCorruptionV2/<ckpt>.pt"                    (V2 decoupled gated-Gaussian mixture)
 #     "saved_models/tiny/MistakeSimCorruptionV1_linear_transition/<ckpt>.pt"  (DEFAULT: P(transition) ~= t)
 #     "saved_models/tiny/MistakeSimCorruptionV1_mask/<ckpt>.pt"               (subs H-matched to masking)
 #     "saved_models/tiny/MistakeSimCorruptionV1_uniform/<ckpt>.pt"            (subs H-matched to uniform)
