@@ -155,6 +155,11 @@ def evaluate_resample(
     """
     model.eval()
     is_mistake_sim = corruptor in (mistake_sim_corruptors.MistakeSimCorruptionV1, mistake_sim_corruptors.MistakeSimCorruptionV2)
+    # insertion/deletion rate columns of t_val differ by version: V1 packs them at
+    # dims 4/5 ([4 sub levels, insert, delete]); V2 at dims 8/9 ([4 probs, 4 stds,
+    # insert, delete]). Bin the missing/spurious-note breakdowns on the right ones.
+    ins_col, del_col = ((8, 9) if corruptor is mistake_sim_corruptors.MistakeSimCorruptionV2
+                        else (4, 5))
 
     dataset = dataloader.SymbolicMusicDataset(test_dir)
     loader  = dataloader.SymbolicMusicDataloader(
@@ -329,7 +334,7 @@ def evaluate_resample(
         for b in range(B):
             ref = _extract_notes(x0_np[b])   # surviving original notes (no <NUL>)
             hyp = _extract_notes(fp_np[b])   # model's cleaned final notes
-            bi_ins, bi_del = _t_bin(t0_np[b, 4]), _t_bin(t0_np[b, 5])
+            bi_ins, bi_del = _t_bin(t0_np[b, ins_col]), _t_bin(t0_np[b, del_col])
 
             sm = difflib.SequenceMatcher(None, ref[:, 0].tolist(), hyp[:, 0].tolist(),
                                          autojunk=False)

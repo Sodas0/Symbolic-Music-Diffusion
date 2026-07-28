@@ -14,6 +14,7 @@ import argparse
 import csv
 import dataclasses
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -98,6 +99,37 @@ def _detect_corruptor(corruption_label: str):
                if corruption_label.startswith("MistakeSimCorruptionV1_") else None)
         return (mistake_sim_corruptors.MistakeSimCorruptionV1, None, sub)
     return None
+
+
+# Map the augmentation-tag characters (train.py's _augment_tag) to the
+# augment_batch kwargs they toggle.
+_AUG_TAG_CHARS = {'p': 'pitch_shift', 'v': 'velocity_shift', 't': 'time_dilation'}
+
+
+def _detect_augment(checkpoint_name: str):
+    """Parse the `augs=...` tag train.py appends to checkpoint filenames into an
+    augment_batch toggle dict, so eval can re-apply the SAME training-time data
+    augmentation (per-sequence pitch/velocity/time transforms). Running the eval
+    through the same augmentation makes its distribution -- and especially the
+    confusion matrices -- span the full usable note range the model was trained
+    on, rather than only the narrower range that literally occurs in the raw test
+    set (e.g. transposition fills in pitches the un-augmented set never visits).
+
+    'augs=pvt' -> all three on; 'augs=pv' -> pitch+velocity; 'augs=none' -> all
+    off. The per-augmentation RANGES are not encoded in the tag (training uses
+    augment_batch's defaults), so eval uses those same defaults. Returns
+    (augment_on: bool, augment_opts: dict), or None if the filename carries no
+    augs tag (the caller then leaves augmentation off)."""
+    m = re.search(r'augs=([a-z]+)', checkpoint_name)
+    if m is None:
+        return None
+    tag  = m.group(1)
+    opts = {kw: False for kw in _AUG_TAG_CHARS.values()}
+    if tag != 'none':
+        for ch in tag:
+            if ch in _AUG_TAG_CHARS:
+                opts[_AUG_TAG_CHARS[ch]] = True
+    return (any(opts.values()), opts)
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +238,8 @@ def evaluate(
     corruptor       = gc.D3PMGaussianCorruption,
     corruptor_variant     = None,
     corruptor_sub_variant = None,
+    augment         = False,
+    augment_opts    = None,
 ) -> dict:
     """Run the model on the test set; return (results, conf_matrices).
 
@@ -269,7 +303,16 @@ def evaluate(
     and mistake-sim, where corrupted inputs are real tokens or <NUL>.)
     """
     model.eval()
-    is_mistake_sim = corruptor is mistake_sim_corruptors.MistakeSimCorruptionV1
+    # Mistake-sim covers BOTH V1 and V2: they share the insert/delete/substitute
+    # forward process and the note-aligned (4-slot) layout, so the ins/del metrics
+    # and the abstention/exclusion handling below apply to each. They differ only
+    # in the t_val layout -- V1 packs [4 sub levels, insert, delete] (insert/delete
+    # at dims 4/5), V2 packs [4 probs, 4 stds, insert, delete] (insert/delete at
+    # dims 8/9) -- so the insertion/deletion rate columns are picked per version.
+    is_mistake_sim_v1 = corruptor is mistake_sim_corruptors.MistakeSimCorruptionV1
+    is_mistake_sim_v2 = corruptor is mistake_sim_corruptors.MistakeSimCorruptionV2
+    is_mistake_sim    = is_mistake_sim_v1 or is_mistake_sim_v2
+    ins_col, del_col  = (8, 9) if is_mistake_sim_v2 else (4, 5)
 
     dataset = dataloader.SymbolicMusicDataset(test_dir)
     loader  = dataloader.SymbolicMusicDataloader(
@@ -282,7 +325,11 @@ def evaluate(
         corruptor=corruptor,
         corruptor_variant=corruptor_variant,
         corruptor_sub_variant=corruptor_sub_variant,
-        device=device,   # corrupt on the GPU, not CPU (no augmentation at eval)
+        augment=augment,             # by default re-apply the SAME augmentation as
+        augment_opts=augment_opts,   # training (see _detect_augment) -- applied to
+                                     # the clean batch BEFORE corruption, so metrics
+                                     # + confusion matrices span the trained range
+        device=device,   # augment + corrupt on the GPU, not CPU
     )
 
     # category table – maps vocab id → category id
@@ -299,6 +346,10 @@ def evaluate(
             'sum_exact': [0]   * n_tbins,
             'n':         [0]   * n_tbins,  # accuracy denominator
         }
+
+    def _empty_cell():
+        # scalar accumulator for one (prob-bin, std-bin) cell of the V2 grid
+        return {'sum_dist': 0.0, 'n_dist': 0, 'sum_exact': 0, 'n': 0}
 
     # accumulators keyed by (subset, cat_id)
     # subset ∈ {'all', 'changed'}
@@ -338,6 +389,24 @@ def evaluate(
         'lost_sec': 0.0, 'lost_n': 0,         # target shift secs on false-NUL real notes
         'n_seqs': 0,
     }
+
+    # V2 only: 2D (transition-prob x jump-std) accumulator per (subset, cat_id).
+    # For each category the prob bin comes from the substitution probability
+    # (t_val dim cat-1) and the std bin from the jump width (t_val dim 4+(cat-1)),
+    # both cut on the same _T_EDGES as the 1D by-t breakdown -- so the report can
+    # show reconstruction quality as a function of BOTH decoupled V2 knobs at once.
+    acc_ps = ({subset: {cat_id: [[_empty_cell() for _ in range(n_tbins)]
+                                 for _ in range(n_tbins)]
+                        for cat_id in _ATTR}
+               for subset in ('all', 'changed')}
+              if is_mistake_sim_v2 else None)
+    # Corrupted-input twin of the grid ('all' positions only, same as acc_corr):
+    # lets the CORRUPTED and CHANGE (model - corrupted) sections render the same
+    # prob x std grid instead of the std-collapsing 1D by-t list.
+    acc_ps_corr = ({cat_id: [[_empty_cell() for _ in range(n_tbins)]
+                             for _ in range(n_tbins)]
+                    for cat_id in _ATTR}
+                   if is_mistake_sim_v2 else None)
 
     n_seqs_seen = 0
     for batch in loader:
@@ -467,6 +536,37 @@ def evaluate(
                         ac['sum_exact'][bi] += corr_exact[pos].sum().item()
                         ac['n'][bi]         += pos.sum().item()
 
+                # V2 grid: bin this attribute's tokens jointly by (prob, std). The
+                # prob axis reuses cat_t (dim cat-1); the std axis reads dim
+                # 4+(cat-1). Same NUL handling as the 1D metrics: NUL predictions
+                # count as wrong (accuracy) but are excluded from the distance sum.
+                if acc_ps is not None:
+                    std_t = t_vals[:, 4 + (cat_id - 1)]                       # [B]
+                    for pi in range(n_tbins):
+                        in_p = (cat_t >= _T_EDGES[pi]) & (cat_t < _T_EDGES[pi + 1])
+                        if not in_p.any():
+                            continue
+                        for si in range(n_tbins):
+                            in_s = (std_t >= _T_EDGES[si]) & (std_t < _T_EDGES[si + 1])
+                            pos  = pos_metric & (in_p & in_s).unsqueeze(1)
+                            if not pos.any():
+                                continue
+                            pos_d = pos & pred_not_nul
+                            cell  = acc_ps[subset][cat_id][pi][si]
+                            cell['sum_dist']  += dist[pos_d].sum().item()
+                            cell['n_dist']    += pos_d.sum().item()
+                            cell['sum_exact'] += exact[pos].sum().item()
+                            cell['n']         += pos.sum().item()
+
+                            # corrupted-input twin over the SAME cell ('all' only)
+                            if subset == 'all':
+                                pos_cd = pos & corr_not_nul
+                                cc = acc_ps_corr[cat_id][pi][si]
+                                cc['sum_dist']  += corr_dist[pos_cd].sum().item()
+                                cc['n_dist']    += pos_cd.sum().item()
+                                cc['sum_exact'] += corr_exact[pos].sum().item()
+                                cc['n']         += pos.sum().item()
+
         # ---- mistake-sim insertion/deletion metrics --------------------------
         if is_mistake_sim:
             S = x0.shape[1]
@@ -490,7 +590,7 @@ def evaluate(
             kept_ins  = inserted & (preds != _NUL_ID)          # insertion the model failed to flag
             false_nul = pitch_slot & (x0 != _NUL_ID) & (preds == _NUL_ID)  # real note wrongly flagged
 
-            t_ins, t_del = t_vals[:, 4], t_vals[:, 5]
+            t_ins, t_del = t_vals[:, ins_col], t_vals[:, del_col]
             for bi in range(n_tbins):
                 lo, hi = _T_EDGES[bi], _T_EDGES[bi + 1]
                 ins_b = inserted & ((t_ins >= lo) & (t_ins < hi)).unsqueeze(1)
@@ -564,6 +664,34 @@ def evaluate(
     # corrupted-input baseline ('all' only), stored under 'all_corrupted' (same
     # shape); the aggregate reporting diffs it against the predicted 'all'.
     results['all_corrupted'] = _aggregate(acc_corr)['all']
+
+    # V2: attach the 2D (prob x std) grid, row-major [prob_bin][std_bin]. The
+    # predicted 'all'/'changed' subsets AND the corrupted-input 'all_corrupted'
+    # baseline all get one, so the reconstruction, corrupted and change sections
+    # each render a grid (the change section diffs the predicted vs corrupted
+    # grids per cell). The presence of the 'by_prob_std' key is what makes the
+    # report render a grid for that attr instead of the std-collapsing 1D list.
+    if is_mistake_sim_v2:
+        def _grid_from(cells):
+            grid = []
+            for pi in range(n_tbins):
+                row = []
+                for si in range(n_tbins):
+                    cell  = cells[pi][si]
+                    n, nd = cell['n'], cell['n_dist']
+                    row.append({
+                        'p_range':   (_T_EDGES[pi], _T_EDGES[pi + 1]),
+                        's_range':   (_T_EDGES[si], _T_EDGES[si + 1]),
+                        'mean_dist': cell['sum_dist']  / nd if nd > 0 else float('nan'),
+                        'accuracy':  cell['sum_exact'] / n  if n  > 0 else float('nan'),
+                        'n':         n,
+                    })
+                grid.append(row)
+            return grid
+        for cat_id, (attr_name, _) in _ATTR.items():
+            for subset in ('all', 'changed'):
+                results[subset][attr_name]['by_prob_std'] = _grid_from(acc_ps[subset][cat_id])
+            results['all_corrupted'][attr_name]['by_prob_std'] = _grid_from(acc_ps_corr[cat_id])
 
     if is_mistake_sim:
         n_ins, n_del = sum(md['ins_n']), sum(md['del_n'])
@@ -662,11 +790,77 @@ def _ms(vals, prec=4, scale=1.0, plus=False):
     return f"{m:{sign}.{prec}f}" if arr.size <= 1 else f"{m:{sign}.{prec}f} ± {s:.{prec}f}"
 
 
+def _print_prob_std_grid(all_results, subset, attr_name):
+    """V2 reconstruction breakdown: a grid of mean_dist / exact-accuracy binned
+    jointly by transition-prob (rows) and jump-std (columns), the two decoupled
+    V2 knobs. Each cell shows the across-run MEAN -- a single-run list shows that
+    run's own value, so the same call serves per-run and aggregate output, in
+    keeping with the other print_* helpers. '-' marks an empty cell."""
+    grids = [r[subset][attr_name]['by_prob_std'] for r in all_results]
+    n_p, n_s = len(grids[0]), len(grids[0][0])
+    LABEL_W, COL_W = 16, 15
+    print(f"    By prob (rows) × std (cols)   cell = mean_dist / acc%")
+    header = " " * LABEL_W + "".join(
+        f"std[{_T_EDGES[si]:.2f},{min(_T_EDGES[si + 1], 1.0):.2f})".rjust(COL_W)
+        for si in range(n_s))
+    print("    " + header)
+    for pi in range(n_p):
+        plo, phi = _T_EDGES[pi], min(_T_EDGES[pi + 1], 1.0)
+        cells = []
+        for si in range(n_s):
+            ntot  = sum(g[pi][si]['n'] for g in grids)
+            dists = np.array([g[pi][si]['mean_dist'] for g in grids], dtype=float)
+            accs  = np.array([g[pi][si]['accuracy']  for g in grids], dtype=float)
+            if ntot == 0 or np.all(np.isnan(dists)):
+                cells.append("-".rjust(COL_W))
+            else:
+                md = float(np.nanmean(dists))
+                ac = float(np.nanmean(accs)) * 100
+                cells.append(f"{md:.3g}/{ac:.0f}%".rjust(COL_W))
+        print("    " + f"p[{plo:.2f},{phi:.2f})".ljust(LABEL_W) + "".join(cells))
+
+
+def _print_prob_std_grid_change(all_results, attr_name):
+    """V2 change grid: per (prob row, std col) cell, the model's change over the
+    corrupted input = (predicted - corrupted), as Δmean_dist / Δacc%. Distance:
+    negative = better (error reduced); accuracy: positive = better. Across-run
+    mean (single run shows its own value), mirroring _print_prob_std_grid. Needs
+    the by_prob_std grid on both the predicted 'all' and the 'all_corrupted'
+    baseline (attached together in evaluate)."""
+    pred = [r['all'][attr_name]['by_prob_std']           for r in all_results]
+    corr = [r['all_corrupted'][attr_name]['by_prob_std'] for r in all_results]
+    n_p, n_s = len(pred[0]), len(pred[0][0])
+    LABEL_W, COL_W = 16, 16
+    print(f"    By prob (rows) × std (cols)   cell = Δmean_dist / Δacc%   (− dist / + acc = better)")
+    header = " " * LABEL_W + "".join(
+        f"std[{_T_EDGES[si]:.2f},{min(_T_EDGES[si + 1], 1.0):.2f})".rjust(COL_W)
+        for si in range(n_s))
+    print("    " + header)
+    for pi in range(n_p):
+        plo, phi = _T_EDGES[pi], min(_T_EDGES[pi + 1], 1.0)
+        cells = []
+        for si in range(n_s):
+            ntot = sum(g[pi][si]['n'] for g in pred)
+            d_imp = np.array([p[pi][si]['mean_dist'] - c[pi][si]['mean_dist']
+                              for p, c in zip(pred, corr)], dtype=float)
+            a_imp = np.array([p[pi][si]['accuracy'] - c[pi][si]['accuracy']
+                              for p, c in zip(pred, corr)], dtype=float)
+            if ntot == 0 or np.all(np.isnan(d_imp)):
+                cells.append("-".rjust(COL_W))
+            else:
+                md = float(np.nanmean(d_imp))
+                ac = float(np.nanmean(a_imp)) * 100
+                cells.append(f"{md:+.3g}/{ac:+.0f}%".rjust(COL_W))
+        print("    " + f"p[{plo:.2f},{phi:.2f})".ljust(LABEL_W) + "".join(cells))
+
+
 def _print_attr_block(all_results, subset, attr_name, units):
     """Per-attribute absolute-metrics block (tokens, mean distance, exact
-    accuracy, and the by-corruption-level-t breakdown) for one subset. Shared by
+    accuracy, and the by-corruption-level breakdown) for one subset. Shared by
     the reconstruction ('all'/'changed') and corrupted-input ('all_corrupted')
-    sections so their layout stays identical."""
+    sections so their layout stays identical. For V2 predicted subsets the 1D
+    by-t table is replaced by the 2D prob×std grid (it subsumes the prob axis and
+    adds the std axis); every other case keeps the 1D by-corruption-level table."""
     n = len(all_results)
     n_tok = sum(r[subset][attr_name]['n_tokens'] for r in all_results)
     dists = [r[subset][attr_name]['mean_dist'] for r in all_results]
@@ -675,6 +869,9 @@ def _print_attr_block(all_results, subset, attr_name, units):
     print(f"    Tokens evaluated : {n_tok:>12,}")
     print(f"    Mean distance    : {_ms(dists)}  {units}")
     print(f"    Exact accuracy   : {_ms(accs, prec=2, scale=100)}%")
+    if all('by_prob_std' in r[subset][attr_name] for r in all_results):
+        _print_prob_std_grid(all_results, subset, attr_name)
+        return
     print(f"    By corruption level (t):")
     for bt in _aggregate_by_t(all_results, lambda r, s=subset, a=attr_name: r[s][a]['by_t']):
         lo, hi = bt['t_range']
@@ -834,6 +1031,10 @@ def print_improvement(all_results, label='') -> None:
         print(f"\n  {attr_name.upper()}")
         print(f"    Δ mean distance  : {_ms(d_imp, plus=True)}  {units}")
         print(f"    Δ exact accuracy : {_ms(a_imp, prec=2, scale=100, plus=True)}%")
+        if all('by_prob_std' in r['all'][attr_name]
+               and 'by_prob_std' in r['all_corrupted'][attr_name] for r in all_results):
+            _print_prob_std_grid_change(all_results, attr_name)
+            continue
         print(f"    By corruption level (t):")
         for bt in _aggregate_by_t(all_results, lambda r, a=attr_name: _improvement_bins(
                 r['all'][a]['by_t'], r['all_corrupted'][a]['by_t'])):
@@ -942,6 +1143,21 @@ def save_results(results: dict, output_dir: Path) -> None:
                     lo, hi = bt['t_range']
                     writer.writerow([subset, attr_name, lo, hi,
                                      bt['mean_dist'], bt['accuracy'], bt['n']])
+
+    # V2 only: the 2D prob×std grid (predicted 'all'/'changed' + corrupted 'all_corrupted').
+    if 'by_prob_std' in results.get('all', {}).get('pitch', {}):
+        with open(output_dir / 'by_prob_std_summary.csv', 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['subset', 'attribute', 'p_lo', 'p_hi', 's_lo', 's_hi',
+                             'mean_dist', 'accuracy', 'n'])
+            for subset in ('all', 'changed', 'all_corrupted'):
+                for _, (attr_name, _) in _ATTR.items():
+                    for row in results[subset][attr_name]['by_prob_std']:
+                        for cell in row:
+                            plo, phi = cell['p_range']
+                            slo, shi = cell['s_range']
+                            writer.writerow([subset, attr_name, plo, phi, slo, shi,
+                                             cell['mean_dist'], cell['accuracy'], cell['n']])
 
     if 'ins_del' in results:
         with open(output_dir / 'ins_del_summary.csv', 'w', newline='') as f:
@@ -1115,6 +1331,31 @@ def save_aggregate(all_results: list, output_dir: Path) -> None:
                                      bt['mean_dist_mean'], bt['mean_dist_std'],
                                      bt['accuracy_mean'],  bt['accuracy_std'], bt['n']])
 
+    # V2 only: aggregate (mean±std across runs) of the 2D prob×std grid.
+    if 'by_prob_std' in all_results[0].get('all', {}).get('pitch', {}):
+        with open(output_dir / 'aggregate_by_prob_std.csv', 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['subset', 'attribute', 'p_lo', 'p_hi', 's_lo', 's_hi',
+                             'mean_dist_mean', 'mean_dist_std',
+                             'accuracy_mean', 'accuracy_std', 'n_total'])
+            for subset in ('all', 'changed', 'all_corrupted'):
+                for _, (attr_name, _) in _ATTR.items():
+                    grids = [r[subset][attr_name]['by_prob_std'] for r in all_results]
+                    n_p, n_s = len(grids[0]), len(grids[0][0])
+                    for pi in range(n_p):
+                        for si in range(n_s):
+                            plo, phi = grids[0][pi][si]['p_range']
+                            slo, shi = grids[0][pi][si]['s_range']
+                            dists = np.array([g[pi][si]['mean_dist'] for g in grids], dtype=float)
+                            accs  = np.array([g[pi][si]['accuracy']  for g in grids], dtype=float)
+                            ntot  = sum(g[pi][si]['n'] for g in grids)
+                            md_m = float(np.nanmean(dists)) if not np.all(np.isnan(dists)) else float('nan')
+                            md_s = float(np.nanstd(dists))  if not np.all(np.isnan(dists)) else float('nan')
+                            ac_m = float(np.nanmean(accs))  if not np.all(np.isnan(accs))  else float('nan')
+                            ac_s = float(np.nanstd(accs))   if not np.all(np.isnan(accs))  else float('nan')
+                            writer.writerow([subset, attr_name, plo, phi, slo, shi,
+                                             md_m, md_s, ac_m, ac_s, ntot])
+
     # change (model - corrupted) by corruption level t, 'all' subset
     # (distance change < 0 = better; accuracy change > 0 = better)
     if 'all_corrupted' in all_results[0]:
@@ -1259,6 +1500,16 @@ def main() -> None:
              'ignored when auto-detecting. Default: None.',
     )
     parser.add_argument(
+        '--no_augment', action='store_true', default=False,
+        help='Disable eval-time data augmentation. By DEFAULT the eval re-applies '
+             'the SAME training-time augmentation the checkpoint was trained with '
+             '(parsed from its `augs=` filename tag, e.g. augs=pvt), applied to '
+             'the clean batch before corruption -- so the metrics and confusion '
+             'matrices span the full usable note range the model saw in training, '
+             'not just the range present in the raw test set. Pass this to score '
+             'the un-augmented test set instead.',
+    )
+    parser.add_argument(
         '--runs', type=int, default=10,
         help='Number of times to run evaluation (default: 1). '
              'Use >1 to get mean ± std across different random corruptions.',
@@ -1302,6 +1553,28 @@ def main() -> None:
         print(f">> Corruptor (auto from '{corruption_label}'): {corruptor.__name__}  "
               f"variant={corruptor_variant}  sub_variant={corruptor_sub_variant}")
 
+    # Data augmentation: by default re-apply the SAME training-time augmentation
+    # the checkpoint was trained with (parsed from its `augs=` filename tag) so the
+    # eval distribution / confusion matrices span the full usable note range; the
+    # ranges use augment_batch's defaults, matching training. --no_augment forces
+    # it off (score the raw, un-augmented test set).
+    if args.no_augment:
+        augment, augment_opts = False, None
+        print(">> Data augmentation: OFF (--no_augment)")
+    else:
+        detected_aug = _detect_augment(Path(args.checkpoint).name)
+        if detected_aug is None:
+            augment, augment_opts = False, None
+            print(">> Data augmentation: OFF (no 'augs=' tag found in checkpoint name)")
+        else:
+            augment, augment_opts = detected_aug
+            if augment:
+                on = [k for k, v in augment_opts.items() if v]
+                print(f">> Data augmentation: ON  {on}  "
+                      f"(matching training; pass --no_augment to disable)")
+            else:
+                print(">> Data augmentation: OFF (checkpoint trained with augs=none)")
+
     # Mistake-sim checkpoints embed their corruption hyper-parameters in the
     # filename (train.py's hyperparam_suffix); warn if the current file-level
     # constants differ, since the eval corruption would then not match training.
@@ -1343,6 +1616,8 @@ def main() -> None:
                 "corruptor_variant":     corruptor_variant,
                 "corruptor_sub_variant": corruptor_sub_variant,
                 "corruptor_auto_detected": args.corruptor is None,
+                "augment":               augment,
+                "augment_opts":          augment_opts,
                 **({"insertion_rate_cap": mistake_sim_corruptors.INSERTION_RATE_CAP,
                     "deletion_rate_cap":  mistake_sim_corruptors.DELETION_RATE_CAP,
                     "distribution_slope": mistake_sim_corruptors.DISTRIBUTION_SLOPE}
@@ -1390,6 +1665,8 @@ def main() -> None:
             corruptor=corruptor,
             corruptor_variant=corruptor_variant,
             corruptor_sub_variant=corruptor_sub_variant,
+            augment=augment,
+            augment_opts=augment_opts,
         )
         all_results.append(results)
         all_conf_matrices.append(conf_matrices)

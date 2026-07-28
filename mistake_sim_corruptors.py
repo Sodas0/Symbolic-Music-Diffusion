@@ -785,12 +785,22 @@ def MistakeSimCorruptionV2(batch, attention_masks, t_val=None):
     # 3. Substitutions: for each valid position an independent Bernoulli(p_c)
     #    gate (p_c = t_vals[:, c]) decides whether a Gaussian jump is APPLIED;
     #    applied positions move by std = t_vals[:, 4+c] * Ks[c] tokens, rounded to
-    #    the nearest token and clamped into the category. `p` = how often a
-    #    substitution is attempted, `std` = how far it moves (independent knobs,
-    #    no cumulative kernel / schedule). std=0 is a true no-op, so P(actual
-    #    change) = p only once std is wide enough that jumps rarely round to 0,
-    #    and -> 0 as std -> 0 -- the same "operation probability" reading as the
-    #    insert/delete rates. Written to corrupt_batch only; target keeps GT.
+    #    the nearest token and REFLECTED back into the category at its boundaries.
+    #    `p` = how often a substitution is attempted, `std` = how far it moves
+    #    (independent knobs, no cumulative kernel / schedule). std=0 is a true
+    #    no-op, so P(actual change) = p only once std is wide enough that jumps
+    #    rarely round to 0, and -> 0 as std -> 0 -- the same "operation
+    #    probability" reading as the insert/delete rates. Written to corrupt_batch
+    #    only; target keeps GT.
+    #
+    #    Boundary handling is a REFLECTION (triangle-wave fold), not a hard clamp.
+    #    A clamp dumps the entire out-of-range Gaussian tail onto the two edge
+    #    tokens -- for wide std that is a huge fraction of the mass (e.g. ~60% at
+    #    sigma=K for a mid-range note), producing big spikes at the category
+    #    edges. Folding instead bounces excursions back inside, so a wide jump
+    #    spreads toward UNIFORM (matching D3PM's wide-noise limit, whose kernel is
+    #    doubly-stochastic with a uniform stationary) with no edge pile-up, and
+    #    std still increases spread monotonically up to that uniform ceiling.
     S = batch.shape[1]
     for c, K in enumerate(Ks):
         p_c   = t_vals[:, c].unsqueeze(1)              # [B, 1] P(substitute) for category c
@@ -802,7 +812,17 @@ def MistakeSimCorruptionV2(batch, attention_masks, t_val=None):
             continue
         x0    = corrupt_batch[bi, si]
         delta = torch.randn(bi.numel(), device=batch.device) * std_c[bi, 0]   # sample from Gaussian N(0, std_c) for each selected position (note: low std means few or no actual change)
-        new   = torch.round(x0.float() + delta).long().clamp(int(starts[c]), int(maxs[c])) 
+        # Reflect the proposed landing y into [lo, hi] via a triangle-wave fold:
+        # fold y-lo into [0, 2W) (W = hi-lo), then mirror the upper half back down
+        # so z lands in [0, W]; iterating this way keeps arbitrarily large jumps
+        # in range (a single sign-flip would not). lo+z is in [lo, hi] by
+        # construction, so rounding stays in-range with no clamp needed.
+        lo, hi = int(starts[c]), int(maxs[c])
+        W = hi - lo                                                     # category width in tokens (>=1)
+        y = x0.float() + delta                                         # proposed landing (pre-round)
+        z = torch.remainder(y - lo, 2 * W)                            # Reflects < lo values, > hi values get stored in the reflection and handled next. VERY large or VERY small values also work out, but why is too long to explain in a comment.
+        z = torch.where(z > W, 2 * W - z, z)                          # reflect upper half -> [0, W]
+        new = torch.round(lo + z).long()                             # back to token ids, guaranteed in-range
         corrupt_batch[bi, si] = new
 
     return batch, corrupt_batch, corruption_mask, t_vals

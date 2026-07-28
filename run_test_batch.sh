@@ -48,6 +48,8 @@ CKPTS=(
 EXTRA_ARGS=()
 # e.g. EXTRA_ARGS=(--runs 5 --seed 0)        # logs to wandb by default
 # e.g. EXTRA_ARGS=(--runs 5 --seed 0 --no_wandb)   # to skip wandb
+# NOTE: eval now re-applies each checkpoint's training-time data augmentation by
+# default (parsed per-path from its `augs=` tag). Add --no_augment to disable.
 # ----------------------------------------------------------------------------
 
 # cd into the project + activate the conda env, but only on the cluster (these

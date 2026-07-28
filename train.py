@@ -372,8 +372,10 @@ def main(train_config, model_config, model_size,
     # Mistake-sim checkpoints additionally embed the corruption hyper-parameters
     # (_icap=..._dcap=..._slope=...) in the filename; the test scripts parse the
     # name and warn if the current file-level constants don't match. The
-    # `_augs=...` suffix records which data augmentations were active in training
-    # (bookkeeping only -- eval never augments, so nothing parses it back).
+    # `_augs=...` suffix records which data augmentations were active in training;
+    # test.py parses it back (see _detect_augment) to re-apply the SAME augmentation
+    # by default at eval, so the eval distribution / confusion matrices span the
+    # full usable note range the model was trained on (--no_augment to disable).
     save_dir = Path(f"./saved_models/{model_size}/{_corruptor_run_label(train_config)}")
     save_dir.mkdir(parents=True, exist_ok=True)
     hp_suffix = (mistake_sim_corruptors.hyperparam_suffix()

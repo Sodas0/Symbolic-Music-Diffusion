@@ -33,12 +33,15 @@
 #   saved_models/tiny/MistakeSimCorruptionV1_mask/<ckpt>.pt               (subs H-matched to masking)
 #   saved_models/tiny/MistakeSimCorruptionV1_uniform/<ckpt>.pt            (subs H-matched to uniform)
 #   saved_models/tiny/MistakeSimCorruptionV1/<ckpt>.pt                    (legacy raw linear-beta, match=None)
-CKPT="saved_models/tiny/MistakeSimCorruptionV1_uniform/DIT_epoch=10_val=1.4573_icap=0.5_dcap=0.5_slope=-1_augs=pvt.pt" 
+CKPT="saved_models/tiny/MistakeSimCorruptionV2/DIT_epoch=2_val=1.3288_augs=pvt.pt"  
 
 # Optional extra flags passed straight to test.py (leave empty for defaults):
 EXTRA_ARGS=()
 # e.g. EXTRA_ARGS=(--runs 5 --seed 0)        # logs to wandb by default
 # e.g. EXTRA_ARGS=(--runs 5 --seed 0 --no_wandb)   # to skip wandb
+# NOTE: eval now re-applies the checkpoint's training-time data augmentation by
+# default (parsed from its `augs=` filename tag) so metrics/confusion matrices
+# span the full usable note range. Add --no_augment to score the raw test set.
 # ----------------------------------------------------------------------------
 
 # cd into the project + activate the conda env, but only on the cluster (these
