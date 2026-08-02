@@ -26,6 +26,25 @@ tp/tstd -> time_shift, i -> insertion rate, d -> deletion rate. `p*` knobs are
 the per-category substitution probabilities (how often a note is changed) and
 `*std` are the Gaussian jump widths in category-fraction units (how far).
 
+Example usage:
+    # Full run: render the clean input, corrupt it with the given knobs, and write
+    # a single-step restoration. The checkpoint arg is a .pt OR a directory of them
+    # (newest auto-picked); the two positionals are the SME .txt input and the
+    # output root. Every corruption knob defaults to 0 (no corruption on that axis).
+    python evaluate_pipeline.py \
+        saved_models/tiny/MistakeSimCorruptionV2/ \
+        data/aria-text/test/000002_0__seg0000.txt \
+        pipeline_out/ \
+        --tp 0.3 --tstd 0.1 --dp 0.2 --dstd 0.1 --i 0.1 --d 0.1 --seed 42
+
+    # Add a 5-step ancestral restoration to that SAME corrupted sample WITHOUT
+    # re-corrupting (input_txt / output_dir / knobs are not needed when resuming --
+    # the exact corrupt tokens + t_vals are read back from the .meta.json sidecar):
+    python evaluate_pipeline.py \
+        saved_models/tiny/MistakeSimCorruptionV2/ \
+        --resume_from pipeline_out/original_000002_0__seg0000/corrupted_000002_0__seg0000_pp0_pstd0_vp0_vstd0_dp0.2_dstd0.1_tp0.3_tstd0.1_i0.1_d0.1 \
+        --a 5
+
 The prediction supports two modes:
   * single-step (default): mirrors test.py's one-shot denoising exactly (same
     prediction_mask handling) -- "here is the corruption, here is the fix".
@@ -79,12 +98,6 @@ _TVAL_ORDER = ['pp', 'vp', 'dp', 'tp', 'pstd', 'vstd', 'dstd', 'tstd', 'i', 'd']
 # Order the knobs appear in the folder-name suffix (prob+std grouped per category,
 # then insert/delete), as specified by the pipeline's naming convention.
 _SUFFIX_ORDER = ['pp', 'pstd', 'vp', 'vstd', 'dp', 'dstd', 'tp', 'tstd', 'i', 'd']
-
-# Token-name prefix each note slot must carry to be a renderable content token
-# (everything else -- <EOS>, <NUL>, the per-category <?MASK> tokens -- is dropped
-# before MIDI conversion, which can only parse NAME_<int> content tokens).
-_SLOT_PREFIX = ('PITCH_', 'VELOCITY_', 'DURATION_', 'TIME_SHIFT_')
-
 
 def _fmt(v: float) -> str:
     """Compact number for filenames: 0.5 -> '0.5', 2.0 -> '2', 0 -> '0'."""
@@ -223,8 +236,10 @@ def _load_resume(resume_path: str, seq_len: int, device):
 
     Accepts the corrupted directory, its .meta.json, or its rendered .txt. Prefers
     the exact .meta.json sidecar; otherwise falls back to the rendered corrupted
-    .txt (re-encoded) plus knobs parsed from the folder name -- an approximate
-    resume that cannot recover <NUL> deletion markers or the abstention mask."""
+    .txt (re-encoded) plus knobs parsed from the folder name. Because the render
+    now keeps <NUL> markers (vec_to_structured_text(include_nul=True)), the
+    fallback recovers the deletion NULs too; only the abstention prediction_mask
+    (never written to the .txt) is still unavailable without the sidecar."""
     p = Path(resume_path)
     if not p.exists():
         raise SystemExit(f">> --resume_from path not found: {p}")
@@ -277,42 +292,41 @@ def _load_resume(resume_path: str, seq_len: int, device):
     corrupt_ids = corrupt_ids.to(device)
     t_vals = _build_tvals(knobs, device)
     print(f">> Resume: no .meta.json -- using rendered {ctxt.name} + knobs from the "
-          f"folder name. APPROXIMATE: <NUL> deletion markers / abstention mask are "
-          f"not recoverable from the render.")
+          f"folder name. <NUL> deletion markers are recovered from the render; the "
+          f"abstention prediction_mask is not (regenerate with a sidecar for that).")
     return corrupted_dir, stem, knobs, t_vals, corrupt_ids, None
 
 
-def _seq_to_lines(seq_ids: torch.Tensor, compact_nul: bool) -> list:
-    """A [1, S] LongTensor -> list of renderable 'PITCH_.. VELOCITY_.. DURATION_..
-    TIME_SHIFT_..' lines.
+def _render(seq, out_dir: Path, stem: str, program: int, sample_rate: int, sf2,
+            compact: bool):
+    """Write <stem>.txt/.mid/.wav for a token-id sequence `seq` ([1, S] / [S])
+    into out_dir.
 
-    When compact_nul is set, <NUL>-pitch notes (deletions in the corrupted
-    sequence; insertion flags in the prediction) are removed first with their
-    timing folded into the previous real note, so the rendition stays rhythmically
-    faithful. Any note still carrying a non-content token in one of its four slots
-    (stray <EOS>/<NUL>/<?MASK>) is then dropped so MIDI conversion never sees a
-    token it cannot parse."""
-    if compact_nul:
-        seq_ids = msc.clean_insertions(seq_ids, preserve_timing=True)
-    toks = tokenizer.decode(seq_ids[0].tolist())
-    lines = []
-    for i in range(0, len(toks) - 3, 4):
-        note = toks[i:i + 4]
-        if all(t.startswith(pre) for t, pre in zip(note, _SLOT_PREFIX)):
-            lines.append(" ".join(note))
-    return lines
+    The .txt is the FAITHFUL rendering (vec_to_structured_text(include_nul=True)):
+    every <NUL> deletion / insertion marker is kept, so the text round-trips back
+    to the exact ids via tokenizer.encode -- this is what --resume_from re-reads,
+    and it fixes the old lossy render that silently dropped deleted notes.
 
-
-def _render(lines, out_dir: Path, stem: str, program: int, sample_rate: int, sf2):
-    """Write <stem>.txt/.mid/.wav for a list of SME lines into out_dir."""
+    The .mid/.wav are rendered from a MIDI-safe line list. By default (compact)
+    that is the folded rendering (include_nul=False): each deleted note's time is
+    preserved in the previous note. Under --no_compact_nul (compact=False) the
+    faithful include_nul=True lines are rendered instead, whose <NUL> notes
+    structured_lines_to_midi skips -- deletions become shortened time, matching
+    the legacy no-compact render."""
     out_dir.mkdir(parents=True, exist_ok=True)
     txt = out_dir / f"{stem}.txt"
     mid = out_dir / f"{stem}.mid"
     wav = out_dir / f"{stem}.wav"
-    txt.write_text(("\n".join(lines) + "\n") if lines else "")
-    data_conversions.structured_text_to_midi(str(txt), str(mid), program=program)
+
+    txt_lines = data_conversions.vec_to_structured_text(seq, include_nul=True)
+    midi_lines = data_conversions.vec_to_structured_text(seq, include_nul=not compact)
+
+    txt.write_text(("\n".join(txt_lines) + "\n") if txt_lines else "")
+    data_conversions.structured_lines_to_midi(midi_lines, str(mid), program=program)
     data_conversions.midi_to_wav(str(mid), str(wav), sample_rate=sample_rate, sf2_path=sf2)
-    print(f">> wrote {txt.name}, {mid.name}, {wav.name}  ({len(lines)} notes)  in {out_dir}")
+    n_nul = sum(1 for l in txt_lines if l.startswith(tokenizer.MISTAKE_TOKEN))
+    print(f">> wrote {txt.name}, {mid.name}, {wav.name}  "
+          f"({len(txt_lines)} notes, {n_nul} <NUL>; {len(midi_lines)} rendered)  in {out_dir}")
     return txt, mid, wav
 
 
@@ -368,8 +382,11 @@ def main() -> None:
     p.add_argument('--seed', type=int, default=None,
                    help="Optional RNG seed so the (random) corruption is reproducible.")
     p.add_argument('--no_compact_nul', action='store_true',
-                   help="Do NOT strip <NUL> notes before rendering (keeps deletions "
-                        "as silent gaps / insertion flags in place). Off by default.")
+                   help="Affects the MIDI/WAV render only: do NOT fold deleted "
+                        "notes' time into the previous note before rendering (the "
+                        "<NUL> notes are just skipped, so the audio shortens). The "
+                        ".txt always keeps every <NUL> marker either way. Off by "
+                        "default (default folds, preserving total timing).")
     p.add_argument('--no_prediction_mask', action='store_true',
                    help="Do not pass the corruptor's prediction_mask to the model "
                         "(by default it is passed, matching training/eval, so inserted "
@@ -462,8 +479,8 @@ def main() -> None:
 
         corrupted_dir = original_dir / f"corrupted_{stem}_{suffix}"
         corrupted_stem = f"corrupted_{stem}_{suffix}"
-        _render(_seq_to_lines(corrupt_ids, compact), corrupted_dir, corrupted_stem,
-                args.program, args.sample_rate, args.sf2)
+        _render(corrupt_ids, corrupted_dir, corrupted_stem,
+                args.program, args.sample_rate, args.sf2, compact)
         # sidecar so future --resume_from reuses this exact corruption (seed-free)
         meta_path = _write_corrupt_meta(corrupted_dir, corrupted_stem, stem, knobs,
                                         t_vals, corrupt_ids, prediction_mask)
@@ -484,8 +501,8 @@ def main() -> None:
         pred_mask = None if args.no_prediction_mask else prediction_mask
         preds = _predict_step(model, corrupt_ids, t_vals, attention_mask,
                               pred_mask, args.temperature)
-    _render(_seq_to_lines(preds, compact), predicted_dir, predicted_stem,
-            args.program, args.sample_rate, args.sf2)
+    _render(preds, predicted_dir, predicted_stem,
+            args.program, args.sample_rate, args.sf2, compact)
 
     print(f"\n>> Done. Prediction written to {predicted_dir}")
 

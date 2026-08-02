@@ -8,6 +8,8 @@ import subprocess
 import numpy as np
 from scipy.io import wavfile
 
+import tokenizer
+
 
 # $$\      $$\ $$$$$$\ $$$$$$$\  $$$$$$\       $$$$$$$$\  $$$$$$\        $$$$$$$$\ $$$$$$$$\ $$\   $$\ $$$$$$$$\ 
 # $$$\    $$$ |\_$$  _|$$  __$$\ \_$$  _|      \__$$  __|$$  __$$\       \__$$  __|$$  _____|$$ |  $$ |\__$$  __|
@@ -88,26 +90,49 @@ def _parse_token(token):
     multi-underscore names like TIME_SHIFT parse correctly)."""
     return int(token.rsplit("_", 1)[1])
 
-def structured_text_to_midi(text_file, midi_file_output, program=0):
-    """Decode a Structured MIDI Encoding text file into a MIDI file.
 
-    Inverse of midi_to_structured_text. Walks a cursor forward by each line's
-    time-shift (looked up from _BINS by index) and places a note of the given
-    pitch, velocity, and quantized duration at the cursor's current position.
-    The program argument selects the General MIDI instrument (0 = Acoustic
-    Grand Piano).
+def _is_content_token(token):
+    """True for a renderable 'NAME_<int>' content token (PITCH_/VELOCITY_/...),
+    False for the special tokens that carry no MIDI value -- <EOS> padding, the
+    <NUL> deletion/insertion marker, and the per-category <?MASK> tokens (all of
+    which start with '<' and have no integer payload)."""
+    if token.startswith("<") or "_" not in token:
+        return False
+    try:
+        int(token.rsplit("_", 1)[1])
+        return True
+    except ValueError:
+        return False
+
+
+def structured_lines_to_midi(lines, midi_file_output, program=0):
+    """Decode already-split SME lines (as read from a .txt or produced by
+    vec_to_structured_text) into a MIDI file.
+
+    Walks a cursor forward by each line's time-shift (looked up from _BINS by
+    index) and places a note of the given pitch, velocity, and quantized duration
+    at the cursor's current position. The program argument selects the General
+    MIDI instrument (0 = Acoustic Grand Piano).
+
+    Lines that are not four parseable content tokens are skipped: <EOS> padding,
+    and any <NUL> deletion/insertion marker (a NUL note has no MIDI note to
+    place). A skipped line contributes no time, so a <NUL> note shortens the
+    output rather than leaving a gap -- render include_nul=True text only when
+    that is the intent; otherwise fold first with vec_to_structured_text(...,
+    include_nul=False).
     """
-    with open(text_file, "r") as f:
-        lines = [line.strip() for line in f if line.strip()]
-
     midi = pretty_midi.PrettyMIDI()
     instrument = pretty_midi.Instrument(program=program)
 
     current_time = 0.0
     for line in lines:
-        if line.startswith("<EOS>"):
+        line = line.strip()
+        if not line:
             continue
-        pitch_tok, velocity_tok, duration_tok, time_shift_tok = line.split()
+        parts = line.split()
+        if len(parts) != 4 or not all(_is_content_token(p) for p in parts):
+            continue
+        pitch_tok, velocity_tok, duration_tok, time_shift_tok = parts
         pitch = _parse_token(pitch_tok)
         velocity = _parse_token(velocity_tok)
         duration = float(_BINS[_parse_token(duration_tok)])
@@ -123,6 +148,91 @@ def structured_text_to_midi(text_file, midi_file_output, program=0):
 
     midi.instruments.append(instrument)
     midi.write(midi_file_output)
+
+
+def structured_text_to_midi(text_file, midi_file_output, program=0):
+    """Decode a Structured MIDI Encoding text file into a MIDI file.
+
+    Inverse of midi_to_structured_text. Thin wrapper over structured_lines_to_midi
+    that reads the .txt off disk; see that function for the placement / skipping
+    rules.
+    """
+    with open(text_file, "r") as f:
+        lines = [line.strip() for line in f if line.strip()]
+    structured_lines_to_midi(lines, midi_file_output, program=program)
+
+
+def _to_id_list(seq_ids):
+    """Normalize a token-id container to a flat python list of ints.
+
+    Accepts a torch.Tensor / numpy array of shape [S] or [1, S] / [B, S] (row 0
+    is taken), or a python list / nested list. No torch import is needed here --
+    tensors are duck-typed through .tolist()."""
+    if hasattr(seq_ids, "tolist"):          # torch.Tensor / np.ndarray
+        seq_ids = seq_ids.tolist()
+    seq_ids = list(seq_ids)
+    if seq_ids and isinstance(seq_ids[0], (list, tuple)):   # [1, S] / [B, S] -> row 0
+        seq_ids = list(seq_ids[0])
+    return [int(x) for x in seq_ids]
+
+
+def vec_to_structured_text(seq_ids, include_nul=False):
+    """Token ids -> Structured MIDI Encoding lines (one note per 4 tokens).
+
+    The id-domain analogue of midi_to_structured_text, and a <NUL>-aware
+    replacement for evaluate_pipeline._seq_to_lines. `seq_ids` is a vector/tensor
+    of token ids (torch.Tensor [S] or [1, S]/[B, S] -- row 0 is used -- numpy
+    array, or python list).
+
+    `include_nul` controls what happens to <NUL> notes -- the corruptor's deleted
+    notes (a real note whose PITCH slot became <NUL> in the corrupted input) and
+    the model's insertion flags (a note predicted <NUL>):
+
+      include_nul=False (default): each <NUL> note is dropped and its time-shift
+        is folded into the closest PREVIOUS real note, so total timing is
+        preserved up to bin re-quantization -- exactly like _seq_to_lines /
+        clean_insertions(preserve_timing=True). Leading <NUL> notes (no prior
+        real note to donate to) drop their time. The result is renderable
+        real-note lines only; feed it to structured_lines_to_midi.
+
+      include_nul=True: <NUL> notes are KEPT verbatim (the literal <NUL> token
+        stays in whichever slot holds it), so the text preserves every deletion /
+        insertion marker and round-trips back to the exact id sequence through
+        tokenizer.encode. This text is NOT directly renderable (a <NUL> pitch has
+        no MIDI note); use it as the faithful, re-loadable artifact.
+
+    Trailing <EOS> padding and stray mask notes are dropped in both modes (a note
+    is classified by its PITCH slot: real PITCH_* or <NUL> is kept, anything else
+    is skipped).
+    """
+    toks = tokenizer.decode(_to_id_list(seq_ids))
+    real_pre = "PITCH_"
+    nul_tok = tokenizer.MISTAKE_TOKEN
+
+    if include_nul:
+        lines = []
+        for i in range(0, len(toks) - 3, 4):
+            note = toks[i:i + 4]
+            if note[0].startswith(real_pre) or note[0] == nul_tok:
+                lines.append(" ".join(note))
+        return lines
+
+    # Fold mode: accumulate each dropped <NUL> note's seconds into the previous
+    # real note, then re-quantize. `emitted` holds [pitch, vel, dur, shift_sec].
+    emitted = []
+    last_real = -1
+    for i in range(0, len(toks) - 3, 4):
+        pitch, vel, dur, shift = toks[i:i + 4]
+        shift_sec = float(_BINS[_parse_token(shift)]) if shift.startswith("TIME_SHIFT_") else 0.0
+        if pitch.startswith(real_pre):
+            emitted.append([pitch, vel, dur, shift_sec])
+            last_real = len(emitted) - 1
+        elif pitch == nul_tok and last_real >= 0:
+            emitted[last_real][3] += shift_sec      # donate to previous real note
+        # leading <NUL> (last_real < 0) or PAD / mask notes: skipped, time dropped
+
+    return [f"{pitch} {vel} {dur} TIME_SHIFT_{_quantize(shift_sec)}"
+            for pitch, vel, dur, shift_sec in emitted]
 
 
 # $$\      $$\ $$$$$$\ $$$$$$$\  $$$$$$\       $$$$$$$$\  $$$$$$\        $$\      $$\  $$$$$$\  $$\    $$\ 

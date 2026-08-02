@@ -1,0 +1,93 @@
+{
+  // --- Reduce CPU from file-watching on this NTFS/ntfs-3g (FUSE) drive ---
+  // Every watched path is a userspace round-trip through mount.ntfs, so we
+  // exclude the large/churny non-source dirs and big binary artifacts.
+  "files.watcherExclude": {
+    "**/.git/objects/**": true,
+    "**/.git/subtree-cache/**": true,
+    "**/wandb/**": true,
+    "**/logs/**": true,
+    "**/saved_models/**": true,
+    "**/temp/**": true,
+    "**/__pycache__/**": true,
+    "**/*.pyc": true,
+    "**/*.npy": true,
+    "**/*.npz": true,
+    "**/*.pt": true,
+    "**/*.pth": true,
+    "**/*.ckpt": true,
+    "**/*.mid": true,
+    "**/*.midi": true,
+    "**/data/aria-midi-v1-deduped-ext/**": true,
+    "**/data/aria-packed/**": true,
+    "**/data/aria-standardized/**": true,
+    "**/data/aria-text/**": true,
+    "**/data/maestro-v3.0.0/**": true,
+    "**/data/manual_review_data/**": true,
+    "**/data/model_generated/**": true,
+    "**/data/textro/**": true
+  },
+
+  // Keep the file tree and quick-open uncluttered (also trims scanning).
+  "files.exclude": {
+    "**/__pycache__": true,
+    "**/*.pyc": true
+  },
+
+  // Keep search fast; it won't crawl data/artifact dirs.
+  "search.exclude": {
+    "**/wandb": true,
+    "**/logs": true,
+    "**/saved_models": true,
+    "**/temp": true,
+    "**/__pycache__": true,
+    "**/*.npy": true,
+    "**/*.npz": true,
+    "**/*.pt": true,
+    "**/*.pth": true,
+    "**/*.ckpt": true,
+    "**/data/aria-midi-v1-deduped-ext/**": true,
+    "**/data/aria-packed/**": true,
+    "**/data/aria-standardized/**": true,
+    "**/data/aria-text/**": true,
+    "**/data/maestro-v3.0.0/**": true,
+    "**/data/manual_review_data/**": true,
+    "**/data/model_generated/**": true,
+    "**/data/textro/**": true
+  },
+
+  // --- Pylance: this is the single biggest CPU consumer (a full core pinned) ---
+  // Only diagnose files you actually have open, and never analyze the heavy dirs.
+  "python.analysis.diagnosticMode": "openFilesOnly",
+  "python.analysis.exclude": [
+    "**/wandb/**",
+    "**/logs/**",
+    "**/saved_models/**",
+    "**/temp/**",
+    "**/__pycache__/**",
+    "**/.git/**",
+    "**/data/aria-midi-v1-deduped-ext/**",
+    "**/data/aria-packed/**",
+    "**/data/aria-standardized/**",
+    "**/data/aria-text/**",
+    "**/data/maestro-v3.0.0/**",
+    "**/data/manual_review_data/**",
+    "**/data/model_generated/**",
+    "**/data/textro/**"
+  ],
+  // Don't index the same heavy dirs for symbol search.
+  "python.analysis.ignore": [
+    "**/wandb/**",
+    "**/logs/**",
+    "**/saved_models/**",
+    "**/temp/**",
+    "**/data/aria-midi-v1-deduped-ext/**",
+    "**/data/aria-packed/**",
+    "**/data/aria-standardized/**",
+    "**/data/aria-text/**",
+    "**/data/maestro-v3.0.0/**",
+    "**/data/manual_review_data/**",
+    "**/data/model_generated/**",
+    "**/data/textro/**"
+  ]
+}

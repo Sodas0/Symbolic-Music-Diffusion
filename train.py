@@ -401,7 +401,7 @@ _CORRUPTORS = {
 
 if __name__ == '__main__':
   parser = argparse.ArgumentParser(description='Train the Symbolic Music Diffusion model.')
-  parser.add_argument('--model_size',    type=str,   default='tiny', 
+  parser.add_argument('--model_size',    type=str,   default='small', 
                       choices=list(model_lib.PRESETS.keys()),
                       help='Model preset size (default: tiny)')
   parser.add_argument('--corruptor',     type=str,   default='GaussianCorruptionDenseBase',
