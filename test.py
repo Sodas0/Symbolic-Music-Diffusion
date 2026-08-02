@@ -382,12 +382,44 @@ def evaluate(
     # mistake-sim insertion/deletion accumulators (unused for other corruptors)
     md = {
         'ins_n': [0] * n_tbins, 'ins_correct': [0] * n_tbins,
+        # false-positive NUL: real, NON-deleted notes (target real, input real --
+        # notes the model was shown as genuine) that it nonetheless predicted
+        # <NUL>. fp_n is the denominator (all such real kept notes), fp_nul the
+        # numerator. Binned by INSERTION rate (same axis as the insertion recall
+        # above), to see whether a high insertion load makes the model over-NUL
+        # real notes. Deletion slots (input <NUL>) are excluded -- a NUL there is
+        # the deletion-restoration miss, tracked under DELETIONS, not a false alarm.
+        'fp_n': [0] * n_tbins, 'fp_nul': [0] * n_tbins,
         'del_n': [0] * n_tbins, 'del_exact': [0] * n_tbins, 'del_nul': [0] * n_tbins,
         'del_real_n': [0] * n_tbins,   # count of REAL deletions (target is a real pitch)
         'del_dist_sum': [0.0] * n_tbins, 'del_dist_n': [0] * n_tbins,
         'phantom_sec': 0.0, 'phantom_n': 0,   # predicted shift secs on KEPT inserted notes
         'lost_sec': 0.0, 'lost_n': 0,         # target shift secs on false-NUL real notes
         'n_seqs': 0,
+        # Per-sequence timing binned for the TIMING breakdown tables. Each bin
+        # holds summed phantom/lost seconds + a sequence count (net = phantom -
+        # lost). The 1D insertion/deletion-rate breakdowns exist for V1 and V2;
+        # the prob×std grids over the TIME-SHIFT and DURATION corruption knobs are
+        # V2-only (V1 has no separate std dimension).
+        'timing_ins': [{'phantom': 0.0, 'lost': 0.0, 'n': 0} for _ in range(n_tbins)],
+        'timing_del': [{'phantom': 0.0, 'lost': 0.0, 'n': 0} for _ in range(n_tbins)],
+        'timing_shift_grid': ([[{'phantom': 0.0, 'lost': 0.0, 'n': 0}
+                                for _ in range(n_tbins)] for _ in range(n_tbins)]
+                              if is_mistake_sim_v2 else None),
+        'timing_dur_grid':   ([[{'phantom': 0.0, 'lost': 0.0, 'n': 0}
+                                for _ in range(n_tbins)] for _ in range(n_tbins)]
+                              if is_mistake_sim_v2 else None),
+        # PITCH and VELOCITY prob×std grids are a SANITY CHECK: pitch/velocity
+        # corruption changes note *identities*, not any note's duration or
+        # time-shift, so it cannot move insertion/deletion timing -- these grids
+        # should read ~flat (all cells ≈ the global net). A gradient here would
+        # flag a leak in the binning or the timing accounting.
+        'timing_pitch_grid': ([[{'phantom': 0.0, 'lost': 0.0, 'n': 0}
+                                for _ in range(n_tbins)] for _ in range(n_tbins)]
+                              if is_mistake_sim_v2 else None),
+        'timing_vel_grid':   ([[{'phantom': 0.0, 'lost': 0.0, 'n': 0}
+                                for _ in range(n_tbins)] for _ in range(n_tbins)]
+                              if is_mistake_sim_v2 else None),
     }
 
     # V2 only: 2D (transition-prob x jump-std) accumulator per (subset, cat_id).
@@ -589,13 +621,25 @@ def evaluate(
             del_real  = deleted & (x0 != _NUL_ID)              # real note to bring back
             kept_ins  = inserted & (preds != _NUL_ID)          # insertion the model failed to flag
             false_nul = pitch_slot & (x0 != _NUL_ID) & (preds == _NUL_ID)  # real note wrongly flagged
+            # false-positive NUL population: real notes presented AS real (target
+            # real AND input real -- not inserted, not deleted). These are the
+            # notes the model should always keep; NUL'ing one is a pure false
+            # alarm (a hallucinated deletion), distinct from failing to restore a
+            # genuinely deleted note. real_kept is the denominator, fp_nul_mask
+            # the notes it got wrong.
+            real_kept    = pitch_slot & (x0 != _NUL_ID) & (corrupt_ids != _NUL_ID)
+            fp_nul_mask  = real_kept & (preds == _NUL_ID)
 
             t_ins, t_del = t_vals[:, ins_col], t_vals[:, del_col]
             for bi in range(n_tbins):
                 lo, hi = _T_EDGES[bi], _T_EDGES[bi + 1]
-                ins_b = inserted & ((t_ins >= lo) & (t_ins < hi)).unsqueeze(1)
+                in_ins_bin = ((t_ins >= lo) & (t_ins < hi)).unsqueeze(1)
+                ins_b = inserted & in_ins_bin
                 md['ins_n'][bi]       += ins_b.sum().item()
                 md['ins_correct'][bi] += (ins_b & ~pred_not_nul).sum().item()
+                # false-positive NUL over real kept notes, same insertion-rate bin
+                md['fp_n'][bi]   += (real_kept   & in_ins_bin).sum().item()
+                md['fp_nul'][bi] += (fp_nul_mask & in_ins_bin).sum().item()
 
                 in_del_bin = ((t_del >= lo) & (t_del < hi)).unsqueeze(1)
                 del_b  = deleted  & in_del_bin
@@ -614,19 +658,59 @@ def evaluate(
             # kept); lost = TARGET shift secs on false-NUL notes (time that
             # cleaning the flagged note would wrongly remove). Non-shift
             # tokens (e.g. a MASK prediction) contribute 0 seconds.
-            def _shift_secs(tok):
+            def _shift_secs_vec(tok):
+                # per-position seconds (0 at non-time-shift tokens), same shape as tok
+                secs = torch.zeros(tok.shape, dtype=torch.float32, device=device)
                 ok = (tok > tokenizer.TIME_SHIFT_IDS_START) & (tok < tokenizer.VOCAB_SIZE)
-                if not ok.any():
-                    return 0.0
-                return mistake_sim_corruptors.timeshift_token_to_sec(tok[ok]).sum().item()
+                if ok.any():
+                    secs[ok] = mistake_sim_corruptors.timeshift_token_to_sec(tok[ok])
+                return secs
 
+            # Per-SEQUENCE phantom / lost seconds: scatter each offending note's
+            # seconds back to its row, so the totals can be binned by that
+            # sequence's own corruption levels below (the global sums are just the
+            # row totals summed, identical to before).
+            B_ = x0.shape[0]
+            phantom_ps = torch.zeros(B_, device=device)
+            lost_ps    = torch.zeros(B_, device=device)
             b_k, s_k = kept_ins.nonzero(as_tuple=True)
-            md['phantom_sec'] += _shift_secs(preds[b_k, s_k + 3])
-            md['phantom_n']   += b_k.numel()
+            if b_k.numel():
+                phantom_ps.scatter_add_(0, b_k, _shift_secs_vec(preds[b_k, s_k + 3]))
             b_f, s_f = false_nul.nonzero(as_tuple=True)
-            md['lost_sec'] += _shift_secs(x0[b_f, s_f + 3])
-            md['lost_n']   += b_f.numel()
-            md['n_seqs']   += x0.shape[0]
+            if b_f.numel():
+                lost_ps.scatter_add_(0, b_f, _shift_secs_vec(x0[b_f, s_f + 3]))
+            md['phantom_sec'] += phantom_ps.sum().item()
+            md['phantom_n']   += b_k.numel()
+            md['lost_sec']    += lost_ps.sum().item()
+            md['lost_n']      += b_f.numel()
+            md['n_seqs']      += B_
+
+            # Bin each sequence's phantom/lost by its own corruption knobs. Same
+            # t-bin edges as the rest of the report; bucketize with right=True so a
+            # value on an edge lands in the higher bin (matching the >= lo & < hi
+            # convention used elsewhere). t_ins / t_del were sliced above.
+            inner = torch.tensor(_T_EDGES[1:-1], device=device)
+            def _tbin(v):
+                return torch.bucketize(v, inner, right=True)
+            ph_l, lo_l = phantom_ps.tolist(), lost_ps.tolist()
+            ins_b, del_b = _tbin(t_ins).tolist(), _tbin(t_del).tolist()
+            if is_mistake_sim_v2:
+                psh_b, ssh_b = _tbin(t_vals[:, 3]).tolist(), _tbin(t_vals[:, 7]).tolist()  # time-shift prob, std
+                pdu_b, sdu_b = _tbin(t_vals[:, 2]).tolist(), _tbin(t_vals[:, 6]).tolist()  # duration   prob, std
+                ppi_b, spi_b = _tbin(t_vals[:, 0]).tolist(), _tbin(t_vals[:, 4]).tolist()  # pitch      prob, std
+                pve_b, sve_b = _tbin(t_vals[:, 1]).tolist(), _tbin(t_vals[:, 5]).tolist()  # velocity   prob, std
+            for bi in range(B_):
+                for cell in (md['timing_ins'][ins_b[bi]], md['timing_del'][del_b[bi]]):
+                    cell['phantom'] += ph_l[bi]; cell['lost'] += lo_l[bi]; cell['n'] += 1
+                if is_mistake_sim_v2:
+                    cs = md['timing_shift_grid'][psh_b[bi]][ssh_b[bi]]
+                    cs['phantom'] += ph_l[bi]; cs['lost'] += lo_l[bi]; cs['n'] += 1
+                    cd = md['timing_dur_grid'][pdu_b[bi]][sdu_b[bi]]
+                    cd['phantom'] += ph_l[bi]; cd['lost'] += lo_l[bi]; cd['n'] += 1
+                    cp = md['timing_pitch_grid'][ppi_b[bi]][spi_b[bi]]
+                    cp['phantom'] += ph_l[bi]; cp['lost'] += lo_l[bi]; cp['n'] += 1
+                    cv = md['timing_vel_grid'][pve_b[bi]][sve_b[bi]]
+                    cv['phantom'] += ph_l[bi]; cv['lost'] += lo_l[bi]; cv['n'] += 1
 
     print(f"\r>> Done. Evaluated {n_seqs_seen}/{n_files} sequences.          ")
 
@@ -697,14 +781,20 @@ def evaluate(
         n_ins, n_del = sum(md['ins_n']), sum(md['del_n'])
         n_del_dist   = sum(md['del_dist_n'])
         n_del_real   = sum(md['del_real_n'])
+        n_fp         = sum(md['fp_n'])
 
         ins_by_t, del_by_t = [], []
         for bi in range(n_tbins):
             t_range = (_T_EDGES[bi], _T_EDGES[bi + 1])
             n = md['ins_n'][bi]
+            nfp = md['fp_n'][bi]
             ins_by_t.append({
                 't_range':  t_range,
                 'accuracy': md['ins_correct'][bi] / n if n > 0 else float('nan'),
+                # false-positive NUL rate: real kept notes wrongly <NUL>'d, over
+                # all real kept notes in this insertion-rate bin.
+                'fp_nul_rate': md['fp_nul'][bi] / nfp if nfp > 0 else float('nan'),
+                'fp_n':     nfp,
                 'n':        n,
             })
             n, nd, nr = md['del_n'][bi], md['del_dist_n'][bi], md['del_real_n'][bi]
@@ -722,6 +812,10 @@ def evaluate(
             'insertion': {
                 'n_inserted': n_ins,
                 'accuracy':   sum(md['ins_correct']) / n_ins if n_ins > 0 else float('nan'),
+                # false-positive NUL: of all real, non-deleted notes the model was
+                # shown (n_real_kept), the fraction it wrongly predicted <NUL>.
+                'n_real_kept':  n_fp,
+                'fp_nul_rate':  sum(md['fp_nul']) / n_fp if n_fp > 0 else float('nan'),
                 'by_t':       ins_by_t,
             },
             'deletion': {
@@ -757,6 +851,33 @@ def evaluate(
                 'net_sec_per_seq':                (md['phantom_sec'] - md['lost_sec']) / n_seqs if n_seqs > 0 else float('nan'),
             },
         }
+
+        # TIMING breakdown tables: per-sequence net seconds (= phantom - lost)
+        # binned by the corruption knobs. 1D by insertion/deletion rate always;
+        # prob×std grids over the time-shift and duration knobs for V2.
+        def _tim_bin(cell):
+            n = cell['n']
+            return {
+                'net_per_seq':     (cell['phantom'] - cell['lost']) / n if n > 0 else float('nan'),
+                'phantom_per_seq': cell['phantom'] / n if n > 0 else float('nan'),
+                'lost_per_seq':    cell['lost'] / n if n > 0 else float('nan'),
+                'n':               n,
+            }
+        tim = results['ins_del']['timing']
+        tim['by_insert_t'] = [{'t_range': (_T_EDGES[bi], _T_EDGES[bi + 1]),
+                               **_tim_bin(md['timing_ins'][bi])} for bi in range(n_tbins)]
+        tim['by_delete_t'] = [{'t_range': (_T_EDGES[bi], _T_EDGES[bi + 1]),
+                               **_tim_bin(md['timing_del'][bi])} for bi in range(n_tbins)]
+        if is_mistake_sim_v2:
+            def _tim_grid(src):
+                return [[{'p_range': (_T_EDGES[pi], _T_EDGES[pi + 1]),
+                          's_range': (_T_EDGES[si], _T_EDGES[si + 1]),
+                          **_tim_bin(src[pi][si])}
+                         for si in range(n_tbins)] for pi in range(n_tbins)]
+            tim['by_shift_prob_std'] = _tim_grid(md['timing_shift_grid'])
+            tim['by_dur_prob_std']   = _tim_grid(md['timing_dur_grid'])
+            tim['by_pitch_prob_std'] = _tim_grid(md['timing_pitch_grid'])
+            tim['by_vel_prob_std']   = _tim_grid(md['timing_vel_grid'])
 
     return results, conf_matrices
 
@@ -854,6 +975,73 @@ def _print_prob_std_grid_change(all_results, attr_name):
         print("    " + f"p[{plo:.2f},{phi:.2f})".ljust(LABEL_W) + "".join(cells))
 
 
+def _print_timing_grid(all_results, grid_key):
+    """Net timing (seconds/sequence, + = output runs long) as a prob×std grid,
+    mirroring _print_prob_std_grid: rows = substitution prob, cols = jump std,
+    each cell the across-run mean net seconds/sequence for sequences whose
+    corruption fell in that (prob, std) cell. '-' marks an empty cell."""
+    grids = [r['ins_del']['timing'][grid_key] for r in all_results]
+    n_p, n_s = len(grids[0]), len(grids[0][0])
+    LABEL_W, COL_W = 16, 15
+    header = " " * LABEL_W + "".join(
+        f"std[{_T_EDGES[si]:.2f},{min(_T_EDGES[si + 1], 1.0):.2f})".rjust(COL_W)
+        for si in range(n_s))
+    print("    " + header)
+    for pi in range(n_p):
+        plo, phi = _T_EDGES[pi], min(_T_EDGES[pi + 1], 1.0)
+        cells = []
+        for si in range(n_s):
+            ntot = sum(g[pi][si]['n'] for g in grids)
+            nets = np.array([g[pi][si]['net_per_seq'] for g in grids], dtype=float)
+            if ntot == 0 or np.all(np.isnan(nets)):
+                cells.append("-".rjust(COL_W))
+            else:
+                cells.append(f"{float(np.nanmean(nets)):+.3g}".rjust(COL_W))
+        print("    " + f"p[{plo:.2f},{phi:.2f})".ljust(LABEL_W) + "".join(cells))
+
+
+def _print_timing_byt(all_results, key, comp_field, comp_label):
+    """1D net-timing breakdown by a single rate (insertion or deletion), showing
+    the dominant component alongside (phantom for insertions, lost for deletions);
+    both in seconds/sequence, averaged over runs."""
+    n = len(all_results)
+    for bt in _aggregate_by_t(all_results, lambda r, k=key: r['ins_del']['timing'][k]):
+        lo, hi = bt['t_range']
+        if bt['n'] == 0:
+            continue
+        print(f"      t=[{lo:.2f},{min(hi,1.0):.2f})  "
+              f"net={_pm(bt['net_per_seq_mean'], bt['net_per_seq_std'], n, plus=True)}  "
+              f"{comp_label}={_pm(bt[f'{comp_field}_mean'], bt[f'{comp_field}_std'], n, plus=True)}  "
+              f"s/seq  n={bt['n']:,}")
+
+
+def _print_timing_breakdown(all_results):
+    """The TIMING breakdown: net seconds/sequence as a function of the time-shift
+    and duration corruption grids (prob×std, V2 only) and of the insertion /
+    deletion rates. Shared by the reconstruction and change TIMING sections."""
+    tim0 = all_results[0]['ins_del']['timing']
+    if 'by_shift_prob_std' in tim0:
+        print(f"\n    Net timing (s/seq, + = runs long) by TIME-SHIFT corruption "
+              f"[prob rows × std cols]:")
+        _print_timing_grid(all_results, 'by_shift_prob_std')
+        print(f"\n    Net timing (s/seq, + = runs long) by DURATION corruption "
+              f"[prob rows × std cols]:")
+        _print_timing_grid(all_results, 'by_dur_prob_std')
+        # Sanity checks: pitch/velocity corruption shouldn't move timing at all,
+        # so these grids should read ~flat (≈ the global net in every cell).
+        print(f"\n    Net timing (s/seq) by PITCH corruption "
+              f"[prob rows × std cols]  (sanity: should be ~flat):")
+        _print_timing_grid(all_results, 'by_pitch_prob_std')
+        print(f"\n    Net timing (s/seq) by VELOCITY corruption "
+              f"[prob rows × std cols]  (sanity: should be ~flat):")
+        _print_timing_grid(all_results, 'by_vel_prob_std')
+    if 'by_insert_t' in tim0:
+        print(f"\n    Net timing (s/seq) by INSERTION rate (phantom = kept-insertion time):")
+        _print_timing_byt(all_results, 'by_insert_t', 'phantom_per_seq', 'phantom')
+        print(f"    Net timing (s/seq) by DELETION rate (lost = false-NUL time removed):")
+        _print_timing_byt(all_results, 'by_delete_t', 'lost_per_seq', 'lost')
+
+
 def _print_attr_block(all_results, subset, attr_name, units):
     """Per-attribute absolute-metrics block (tokens, mean distance, exact
     accuracy, and the by-corruption-level breakdown) for one subset. Shared by
@@ -903,16 +1091,20 @@ def print_reconstruction(all_results, label='') -> None:
         # insertions
         n_ins   = sum(r['ins_del']['insertion']['n_inserted'] for r in all_results)
         ins_acc = [r['ins_del']['insertion']['accuracy'] for r in all_results]
+        fp_rate = [r['ins_del']['insertion']['fp_nul_rate'] for r in all_results]
+        n_kept  = sum(r['ins_del']['insertion']['n_real_kept'] for r in all_results)
         print(f"\n  INSERTIONS (target <NUL>: note should be removed)")
         print(f"    Inserted notes   : {n_ins:>12,}")
         print(f"    NUL accuracy     : {_ms(ins_acc, prec=2, scale=100)}%")
+        print(f"    FP-NUL rate      : {_ms(fp_rate, prec=2, scale=100)}%  (real kept notes wrongly <NUL>'d; n={n_kept:,})")
         print(f"    By insertion-rate (t):")
         for bt in _aggregate_by_t(all_results, lambda r: r['ins_del']['insertion']['by_t']):
             lo, hi = bt['t_range']
             if bt['n'] == 0:
                 continue
             print(f"      t=[{lo:.2f},{min(hi,1.0):.2f})  "
-                  f"acc={_pm(bt['accuracy_mean']*100, bt['accuracy_std']*100, n, prec=1)}%  n={bt['n']:,}")
+                  f"NUL acc={_pm(bt['accuracy_mean']*100, bt['accuracy_std']*100, n, prec=1)}%  "
+                  f"fp_nul={_pm(bt['fp_nul_rate_mean']*100, bt['fp_nul_rate_std']*100, n, prec=2)}%  n={bt['n']:,}")
         # deletions
         n_del  = sum(r['ins_del']['deletion']['n_deleted'] for r in all_results)
         n_real = sum(r['ins_del']['deletion']['n_real_deleted'] for r in all_results)
@@ -949,6 +1141,7 @@ def print_reconstruction(all_results, label='') -> None:
         print(f"    Lost time        : {_ms(lost_rate)}  s/false-NUL  (n={n_false:,})")
         print(f"    Net per sequence : {_ms(net_seq, plus=True)}  s  "
               f"(phantom {_ms(phantom_seq)} - lost {_ms(lost_seq)}; + = runs long)")
+        _print_timing_breakdown(all_results)
     print(f"\n{'=' * 64}\n")
 
 
@@ -1050,6 +1243,8 @@ def print_improvement(all_results, label='') -> None:
         n_del   = sum(r['ins_del']['deletion']['n_deleted'] for r in all_results)
         n_real  = sum(r['ins_del']['deletion']['n_real_deleted'] for r in all_results)
         ins_acc      = [r['ins_del']['insertion']['accuracy']       for r in all_results]
+        fp_rate      = [r['ins_del']['insertion']['fp_nul_rate']    for r in all_results]
+        n_kept       = sum(r['ins_del']['insertion']['n_real_kept'] for r in all_results)
         del_restored = [r['ins_del']['deletion']['restored_rate']   for r in all_results]
         del_acc      = [r['ins_del']['deletion']['accuracy']        for r in all_results]
         del_dist     = [r['ins_del']['deletion']['mean_dist']       for r in all_results]
@@ -1060,13 +1255,15 @@ def print_improvement(all_results, label='') -> None:
         print(f"\n  INSERTIONS (target <NUL>: note should be removed)")
         print(f"    Inserted notes   : {n_ins:>12,}")
         print(f"    NUL accuracy     : {_ms(ins_acc, prec=2, scale=100)}%")
+        print(f"    FP-NUL rate      : {_ms(fp_rate, prec=2, scale=100)}%  (real kept notes wrongly <NUL>'d; n={n_kept:,})")
         print(f"    By insertion-rate (t):")
         for bt in _aggregate_by_t(all_results, lambda r: r['ins_del']['insertion']['by_t']):
             lo, hi = bt['t_range']
             if bt['n'] == 0:
                 continue
             print(f"      t=[{lo:.2f},{min(hi,1.0):.2f})  "
-                  f"NUL acc={_pm(bt['accuracy_mean']*100, bt['accuracy_std']*100, n, prec=1)}%  n={bt['n']:,}")
+                  f"NUL acc={_pm(bt['accuracy_mean']*100, bt['accuracy_std']*100, n, prec=1)}%  "
+                  f"fp_nul={_pm(bt['fp_nul_rate_mean']*100, bt['fp_nul_rate_std']*100, n, prec=2)}%  n={bt['n']:,}")
         print(f"\n  DELETIONS (input <NUL>: note must be restored)")
         print(f"    Deleted notes    : {n_del:>12,}")
         print(f"    Restored         : {_ms(del_restored, prec=2, scale=100)}%  (not wrongly nulled)")
@@ -1086,6 +1283,7 @@ def print_improvement(all_results, label='') -> None:
                   f"real_del_nul={_pm(bt['real_del_nul_rate_mean']*100, bt['real_del_nul_rate_std']*100, n, prec=1)}%  n={bt['n']:,}")
         print(f"\n  TIMING")
         print(f"    Net per sequence : {_ms(net_seq, plus=True)}  s  (+ = runs long)")
+        _print_timing_breakdown(all_results)
     print(f"\n{'=' * 64}\n")
 
 
@@ -1165,9 +1363,35 @@ def save_results(results: dict, output_dir: Path) -> None:
             writer.writerow(['group', 'metric', 'value'])
             for group in ('insertion', 'deletion', 'timing'):
                 for k, v in results['ins_del'][group].items():
-                    if k == 'by_t':
+                    if isinstance(v, list):   # by_t and the timing breakdown tables
                         continue
                     writer.writerow([group, k, v])
+
+        # TIMING breakdown tables: net/phantom/lost seconds per sequence, binned
+        # by the corruption knobs (time-shift & duration prob×std grids for V2,
+        # plus the insertion/deletion-rate 1D breakdowns).
+        tim = results['ins_del']['timing']
+        if 'by_insert_t' in tim:
+            with open(output_dir / 'timing_breakdown.csv', 'w', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(['breakdown', 'p_lo', 'p_hi', 's_lo', 's_hi',
+                                 'net_per_seq', 'phantom_per_seq', 'lost_per_seq', 'n'])
+                for gkey, gname in (('by_shift_prob_std', 'time_shift'),
+                                    ('by_dur_prob_std', 'duration'),
+                                    ('by_pitch_prob_std', 'pitch'),
+                                    ('by_vel_prob_std', 'velocity')):
+                    for row in tim.get(gkey, []):
+                        for c in row:
+                            writer.writerow([gname, *c['p_range'], *c['s_range'],
+                                             c['net_per_seq'], c['phantom_per_seq'],
+                                             c['lost_per_seq'], c['n']])
+                for rkey, rname in (('by_insert_t', 'insertion_rate'),
+                                    ('by_delete_t', 'deletion_rate')):
+                    for c in tim[rkey]:
+                        lo, hi = c['t_range']
+                        writer.writerow([rname, lo, hi, '', '',
+                                         c['net_per_seq'], c['phantom_per_seq'],
+                                         c['lost_per_seq'], c['n']])
 
     print(f">> Saved results to {output_dir}")
 
@@ -1377,7 +1601,8 @@ def save_aggregate(all_results: list, output_dir: Path) -> None:
             writer = csv.writer(f)
             writer.writerow(['group', 'metric', 'mean', 'std'])
             for group in ('insertion', 'deletion', 'timing'):
-                keys = [k for k in all_results[0]['ins_del'][group] if k != 'by_t']
+                keys = [k for k in all_results[0]['ins_del'][group]
+                        if not isinstance(all_results[0]['ins_del'][group][k], list)]
                 for k in keys:
                     vals = [r['ins_del'][group][k] for r in all_results]
                     writer.writerow([group, k, np.mean(vals), np.std(vals)])
@@ -1386,7 +1611,7 @@ def save_aggregate(all_results: list, output_dir: Path) -> None:
         with open(output_dir / 'aggregate_ins_del_by_t.csv', 'w', newline='') as f:
             writer = csv.writer(f)
             writer.writerow(['group', 't_lo', 't_hi', 'metric', 'mean', 'std', 'n_total'])
-            for group, metrics in (('insertion', ('accuracy',)),
+            for group, metrics in (('insertion', ('accuracy', 'fp_nul_rate')),
                                     ('deletion', ('accuracy', 'mean_dist', 'wrongly_nul_rate', 'real_del_nul_rate'))):
                 for bt in _aggregate_by_t(all_results,
                                           lambda r, g=group: r['ins_del'][g]['by_t']):
@@ -1394,6 +1619,46 @@ def save_aggregate(all_results: list, output_dir: Path) -> None:
                     for m in metrics:
                         writer.writerow([group, lo, hi, m,
                                          bt[f'{m}_mean'], bt[f'{m}_std'], bt['n']])
+
+        # TIMING breakdown tables aggregated over runs (mean±std of net seconds
+        # per sequence, + phantom/lost means), binned by the corruption knobs.
+        t0 = all_results[0]['ins_del']['timing']
+        if 'by_insert_t' in t0:
+            def _nms(vals):
+                a = np.asarray(vals, dtype=float)
+                if np.all(np.isnan(a)):
+                    return float('nan'), float('nan')
+                return float(np.nanmean(a)), float(np.nanstd(a))
+            with open(output_dir / 'aggregate_timing_breakdown.csv', 'w', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(['breakdown', 'p_lo', 'p_hi', 's_lo', 's_hi',
+                                 'net_mean', 'net_std', 'phantom_mean', 'lost_mean', 'n_total'])
+                for gkey, gname in (('by_shift_prob_std', 'time_shift'),
+                                    ('by_dur_prob_std', 'duration'),
+                                    ('by_pitch_prob_std', 'pitch'),
+                                    ('by_vel_prob_std', 'velocity')):
+                    if gkey not in t0:
+                        continue
+                    grids = [r['ins_del']['timing'][gkey] for r in all_results]
+                    n_p, n_s = len(grids[0]), len(grids[0][0])
+                    for pi in range(n_p):
+                        for si in range(n_s):
+                            net_m, net_s = _nms([g[pi][si]['net_per_seq']     for g in grids])
+                            ph_m, _      = _nms([g[pi][si]['phantom_per_seq'] for g in grids])
+                            lo_m, _      = _nms([g[pi][si]['lost_per_seq']    for g in grids])
+                            ntot = sum(g[pi][si]['n'] for g in grids)
+                            plo, phi = grids[0][pi][si]['p_range']
+                            slo, shi = grids[0][pi][si]['s_range']
+                            writer.writerow([gname, plo, phi, slo, shi,
+                                             net_m, net_s, ph_m, lo_m, ntot])
+                for rkey, rname in (('by_insert_t', 'insertion_rate'),
+                                    ('by_delete_t', 'deletion_rate')):
+                    for bt in _aggregate_by_t(all_results,
+                                              lambda r, k=rkey: r['ins_del']['timing'][k]):
+                        lo, hi = bt['t_range']
+                        writer.writerow([rname, lo, hi, '', '',
+                                         bt['net_per_seq_mean'], bt['net_per_seq_std'],
+                                         bt['phantom_per_seq_mean'], bt['lost_per_seq_mean'], bt['n']])
 
     print(f">> Saved aggregate results to {output_dir}")
 

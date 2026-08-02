@@ -33,7 +33,7 @@
 #   saved_models/tiny/MistakeSimCorruptionV1_mask/<ckpt>.pt               (subs H-matched to masking)
 #   saved_models/tiny/MistakeSimCorruptionV1_uniform/<ckpt>.pt            (subs H-matched to uniform)
 #   saved_models/tiny/MistakeSimCorruptionV1/<ckpt>.pt                    (legacy raw linear-beta, match=None)
-CKPT="saved_models/tiny/MistakeSimCorruptionV2/DIT_epoch=2_val=1.3288_augs=pvt.pt"  
+CKPT="saved_models/tiny/MistakeSimCorruptionV2/DIT_epoch=16_val=1.2992_augs=pvt.pt" 
 
 # Optional extra flags passed straight to test.py (leave empty for defaults):
 EXTRA_ARGS=()
