@@ -8,6 +8,9 @@
 #SBATCH --cpus-per-task=6
 #SBATCH --mem=80G
 #SBATCH --time=0-48:00:00
+#SBATCH --mail-type=BEGIN,END,FAIL
+#SBATCH --mail-user=tassini@oregonstate.edu
+
 
 # Run the single-step denoising eval (test.py) on ONE checkpoint. 
 # 

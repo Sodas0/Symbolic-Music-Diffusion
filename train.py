@@ -1,5 +1,6 @@
 
 import argparse
+import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -112,7 +113,9 @@ def _augment_tag(train_config):
 
 def main(train_config, model_config, model_size,
          train_set="./data/aria-packed/train.npy",
-         validation_set="./data/aria-packed/validation.npy"):
+         validation_set="./data/aria-packed/validation.npy",
+         resume_from=None):
+  print(">> main(): entered; detecting device ...", flush=True)
   device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
   if device.type == 'cuda':
     print(f'>> Loading model to GPU: {torch.cuda.get_device_name(0)}')
@@ -131,6 +134,7 @@ def main(train_config, model_config, model_size,
         "corruptor":              train_config.corruptor.__name__,
         "corruptor_variant":      train_config.corruptor_variant,
         "corruptor_sub_variant":  train_config.corruptor_sub_variant,
+        "resume_from":            resume_from,
         "hidden_size":   model_config.hidden_size,
         "n_blocks":      model_config.n_blocks,
         "n_heads":       model_config.n_heads,
@@ -169,6 +173,36 @@ def main(train_config, model_config, model_size,
   # Wrap the bare ModelConfig in a one-slot namespace to satisfy that.
   model = model_lib.DIT(SimpleNamespace(model=model_config), vocab_size)
   model = model.to(device)
+
+  # ---- Resume from checkpoint (optional) ----------------------------------
+  # Load weights from a previously saved checkpoint before training. Checkpoints
+  # are saved as a bare model.state_dict() (see torch.save below), so we load
+  # straight into the model. NOTE: optimizer moments are NOT restored (they were
+  # never saved) -- AdamW re-warms its first/second-moment estimates over the
+  # first handful of steps, and there is no LR-schedule state to lose since the
+  # LR is constant. The start epoch is parsed from the `epoch=N` in the filename
+  # so the epoch counter, wandb steps, and freshly saved checkpoint names
+  # continue from N+1 (rather than overwriting the earlier run's early epochs);
+  # if the name can't be parsed we fall back to starting the counter at 0.
+  start_epoch = 0
+  if resume_from:
+    ckpt_path = Path(resume_from)
+    print(f">> Resume: loading checkpoint from {ckpt_path} ...", flush=True)
+    if not ckpt_path.is_file():
+      raise FileNotFoundError(f"--resume_from checkpoint not found: {ckpt_path}")
+    state_dict = torch.load(ckpt_path, map_location=device)
+    print(f">> Resume: checkpoint read ({len(state_dict)} tensors); loading into model ...", flush=True)
+    model.load_state_dict(state_dict)
+    print(f">> Resume: model weights loaded from {ckpt_path}", flush=True)
+    m = re.search(r'epoch=(\d+)', ckpt_path.name)
+    if m:
+      start_epoch = int(m.group(1)) + 1
+      print(f">> Continuing training at epoch {start_epoch} (parsed from checkpoint filename)")
+    else:
+      print(">> Could not parse 'epoch=N' from checkpoint filename; starting epoch counter at 0")
+    if start_epoch >= train_config.epochs:
+      print(f">> WARNING: start_epoch ({start_epoch}) >= epochs ({train_config.epochs}); "
+            f"no epochs will run. Increase --epochs to train further.")
 
   # ---- Gradient checkpointing ---------------------------------------------
   # Tell the DIT to wrap each transformer block call in torch.utils.checkpoint,
@@ -253,7 +287,7 @@ def main(train_config, model_config, model_size,
 
   print("Training...")
   global_step = 0  # counts optimizer steps (not micro-batches)
-  for epoch in range(train_config.epochs):
+  for epoch in range(start_epoch, train_config.epochs):
     model.train()
     epoch_loss, epoch_tokens = 0.0, 0
     # We zero grads once before the accumulation window opens, then again after every
@@ -400,8 +434,12 @@ _CORRUPTORS = {
 }
 
 if __name__ == '__main__':
+  # Fires as soon as the (slow, NFS-bound) imports at the top of the file finish,
+  # so an empty log means "still importing / never launched" rather than "crashed
+  # silently". flush=True guarantees it lands even without `python -u`.
+  print(">> train.py: imports loaded, parsing arguments ...", flush=True)
   parser = argparse.ArgumentParser(description='Train the Symbolic Music Diffusion model.')
-  parser.add_argument('--model_size',    type=str,   default='small', 
+  parser.add_argument('--model_size',    type=str,   default='small', # normally tiny
                       choices=list(model_lib.PRESETS.keys()),
                       help='Model preset size (default: tiny)')
   parser.add_argument('--corruptor',     type=str,   default='GaussianCorruptionDenseBase',
@@ -445,7 +483,15 @@ if __name__ == '__main__':
   parser.add_argument('--val_set',   type=str, default="./data/aria-packed/validation.npy",
                       help='Validation data: packed .npy or a folder of token .txt files '
                            '(default: ./data/aria-packed/validation.npy)')
+  parser.add_argument('--resume_from', type=str, default=None,
+                      help='Path to a saved checkpoint (.pt, a bare model.state_dict()) to load '
+                           'before training. Model weights are restored; optimizer moments are '
+                           'NOT (they are not saved). The epoch counter continues from the '
+                           'epoch=N parsed from the filename, so give --epochs a value larger '
+                           'than N to train further. Default: None (train from scratch).')
   args = parser.parse_args()
+  print(f">> train.py: args parsed — model_size={args.model_size} corruptor={args.corruptor} "
+        f"epochs={args.epochs} resume_from={args.resume_from}", flush=True)
 
   train_config = TrainConfig(
     epochs               = args.epochs,
@@ -486,4 +532,5 @@ if __name__ == '__main__':
   model_config = replace(model_lib.PRESETS[args.model_size],
                          cond_groups=_cond_groups, cond_global=_cond_global)
   main(train_config, model_config, args.model_size,
-       train_set=args.train_set, validation_set=args.val_set)
+       train_set=args.train_set, validation_set=args.val_set,
+       resume_from=args.resume_from)

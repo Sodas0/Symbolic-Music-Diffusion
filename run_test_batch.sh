@@ -6,8 +6,11 @@
 #SBATCH --account=eecs
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=6
-#SBATCH --mem=64G
-#SBATCH --time=0-08:00:00
+#SBATCH --mem=80G
+#SBATCH --time=0-48:00:00
+#SBATCH --mail-type=BEGIN,END,FAIL
+#SBATCH --mail-user=tassini@oregonstate.edu
+
 
 # Batch version of run_test.sh: run the single-step denoising eval (test.py) on
 # SEVERAL checkpoints, one after another.
