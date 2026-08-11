@@ -1119,7 +1119,7 @@ def print_reconstruction(all_results, label='') -> None:
         print(f"    Wrongly-NUL rate : {_ms(del_wnul, prec=2, scale=100)}%  (real note left deleted, over ALL deletions)")
         print(f"    Real-del NUL rate: {_ms(del_rnul, prec=2, scale=100)}%  (of REAL deleted notes, fraction left NUL; n_real={n_real:,})")
         print(f"    By deletion-rate (t):")
-        for bt in _aggregate_by_t(all_results, lambda r: r['ins_del']['deletion']['by_t']):
+        for bt in _aggregate_by_t(all_results, lambda r: r['ins_del']['deletion']['by_t']): 
             lo, hi = bt['t_range']
             if bt['n'] == 0:
                 continue
@@ -1415,10 +1415,17 @@ def _get_plt():
 def confusion_figure(cm, cat_id, attr_name, subset, caption=''):
     """Render one confusion matrix as a matplotlib figure (log1p-normalized).
 
-    For the pitch matrix, row/col 0 is the <NUL> marker: it is drawn FIRST and
-    visually separated from the substitution block by a small blank gutter, so
-    insertion/deletion error mass reads as distinct from substitution errors.
-    Returns the figure, or None if matplotlib is unavailable.
+    Rendered in grayscale: darker = fewer counts at that (true, pred) cell,
+    lighter = more. For the pitch matrix, index 0 is the <NUL> marker
+    (insertion/deletion mass). The NUL row/col is split off from the
+    substitution block and centred in a blank corridor -- half way between the
+    axis and the body -- so it reads as distinct from substitution errors, and
+    the (NUL true, NUL predicted) "correct" cell is drawn as an isolated square
+    in that corridor. The whole background -- figure, axes, and every gap -- is
+    left transparent (the figure is saved with transparent=True), so only the
+    grayscale cells and labels carry ink; drop it onto any paper background
+    (e.g. a light grey) as needed. Returns the figure, or None if matplotlib is
+    unavailable.
     """
     plt = _get_plt()
     if plt is None:
@@ -1430,27 +1437,34 @@ def confusion_figure(cm, cat_id, attr_name, subset, caption=''):
 
     has_nul = _CONF_SIZES[cat_id] != _CAT_SIZES[cat_id]
     if has_nul:
-        # insert a NaN gutter between the NUL row/col and the rest; NaN cells
-        # render in the 'bad' color (white) so the separation is visible.
-        sz  = img.shape[0]
-        gap = max(2, sz // 32)
-        disp = np.full((sz + gap, sz + gap), np.nan)
-        disp[0, 0]                   = img[0, 0]
-        disp[0, 1 + gap:]            = img[0, 1:]
-        disp[1 + gap:, 0]            = img[1:, 0]
-        disp[1 + gap:, 1 + gap:]     = img[1:, 1:]
+        # Split the NUL row/col (index 0) off from the substitution block and
+        # centre it in a blank corridor: `gut` blank cells on EACH side put the
+        # NUL band exactly half way between the axis and the body. Gaps are NaN
+        # (transparent). The (NUL, NUL) correct cell is placed as an isolated
+        # square in that corridor so it stays readable on its own.
+        sz     = img.shape[0]          # NUL + real bins
+        n_real = sz - 1
+        gut    = max(2, n_real // 32)  # blank width on each side of the NUL band
+        nul    = gut                   # NUL band index (blank [0, gut) before it)
+        b0     = 2 * gut + 1           # body start (blank gutter [gut+1, b0) after)
+        disp = np.full((sz + 2 * gut, sz + 2 * gut), np.nan)
+        disp[b0:, b0:] = img[1:, 1:]   # substitution block
+        disp[nul, nul] = img[0, 0]     # isolated NUL-correct square
+        disp[nul, b0:] = img[0, 1:]    # NUL true,  real predicted
+        disp[b0:, nul] = img[1:, 0]    # real true, NUL predicted
     else:
         disp = img
 
     fig, ax = plt.subplots(figsize=(5.5, 5))
-    cmap = plt.get_cmap('viridis').copy()
-    cmap.set_bad('white')
+    # Grayscale: 0 -> black (fewest counts), 1 -> white (most counts). NaN gaps
+    # stay transparent (the whole figure is saved with transparent=True), so the
+    # background can be set to anything when the figure is placed in a document.
+    cmap = plt.get_cmap('gray').copy()
+    cmap.set_bad(alpha=0.0)
     ax.imshow(disp, cmap=cmap, interpolation='nearest')
     if has_nul:
-        n_real = img.shape[0] - 1
-        gap = disp.shape[0] - img.shape[0]
         mid = n_real // 2
-        ticks  = [0, 1 + gap + mid, gap + n_real]
+        ticks  = [nul, b0 + mid, b0 + n_real - 1]
         labels = ['NUL', str(mid), str(n_real - 1)]
         ax.set_xticks(ticks); ax.set_xticklabels(labels)
         ax.set_yticks(ticks); ax.set_yticklabels(labels)
@@ -1494,7 +1508,8 @@ def save_confusion_average(avg_conf: dict, output_dir: Path, n_runs: int) -> Non
             fig = confusion_figure(cm, cat_id, attr_name, subset,
                                    caption=f'mean over {n_runs} run(s)')
             if fig is not None:
-                fig.savefig(output_dir / f'confusion_{attr_name}_{subset}_avg.png', dpi=150)
+                fig.savefig(output_dir / f'confusion_{attr_name}_{subset}_avg.png',
+                            dpi=150, transparent=True)
                 import matplotlib.pyplot as plt
                 plt.close(fig)
     print(f">> Saved averaged confusion matrices to {output_dir}")

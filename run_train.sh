@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=msuic_diff
+#SBATCH --job-name=music_diff
 # --chdir sets the job's working directory BEFORE Slurm opens the log files.
 # Without it, the relative logs/ paths below are resolved against whatever
 # directory you ran `sbatch` from; if that has no logs/ subfolder, Slurm can't
@@ -15,7 +15,7 @@
 #SBATCH --mem=80G
 #SBATCH --time=0-48:00:00 
 #SBATCH --mail-type=BEGIN,END,FAIL
-#SBATCH --mail-user=tassini@oregonstate.edu
+#SBATCH --mail-user=tassini@oregonstate.edu 
 
 
 cd /nfs/guille/eecs_research/soundbendor/ianT/SymbolicMusicDiffusion/project
@@ -55,7 +55,9 @@ RUN=8
 # under ./saved_models/... and set --epochs (below is the default 64) higher
 # than the checkpoint's epoch to keep training.  
 RESUME=1
-MODEL_CHECKPOINT="/nfs/guille/eecs_research/soundbendor/ianT/SymbolicMusicDiffusion/project/saved_models/small/MistakeSimCorruptionV2/DIT_epoch=3_val=1.2990_augs=pvt.pt" 
+MODEL_CHECKPOINT="/nfs/guille/eecs_research/soundbendor/ianT/SymbolicMusicDiffusion/project/saved_models/tiny/MistakeSimCorruptionV2/DIT_epoch=17_val=1.2958_augs=pvt.pt" 
+# model must always matche what it loads. Presets: micro | tiny | small | medium.
+MODEL_SIZE="tiny"
 
 
 RESUME_ARGS=()
@@ -72,6 +74,22 @@ if [ "$RESUME" -eq 1 ]; then
     fi
     RESUME_ARGS=(--resume_from "$MODEL_CHECKPOINT")
     echo ">> Resuming training from checkpoint: $MODEL_CHECKPOINT"
+    # Derive the architecture from the checkpoint's path layout
+    # (saved_models/<size>/<corruptor>/<ckpt>.pt) and use THAT for --model_size,
+    # so the resumed model always matches the checkpoint -- exactly the mismatch
+    # that bit when the size was left to train.py's default ('small').
+    CKPT_SIZE="$(basename "$(dirname "$(dirname "$MODEL_CHECKPOINT")")")"
+    case "$CKPT_SIZE" in
+        micro|tiny|small|medium)
+            if [ "$CKPT_SIZE" != "$MODEL_SIZE" ]; then
+                echo ">> NOTE: overriding MODEL_SIZE '$MODEL_SIZE' -> '$CKPT_SIZE' to match the checkpoint."
+                MODEL_SIZE="$CKPT_SIZE"
+            fi ;;
+        *)
+            echo ">> WARNING: could not derive a known model size from the checkpoint path"
+            echo ">>          ('$CKPT_SIZE'); using MODEL_SIZE='$MODEL_SIZE' as-is. If load_state_dict"
+            echo ">>          fails with size mismatches, set MODEL_SIZE to the checkpoint's preset." ;;
+    esac
 fi
 
 # Select the corruptor-specific flags for the chosen RUN (see legend above).
@@ -102,8 +120,8 @@ case "$RUN" in
         exit 1 ;;
 esac
 
-CMD=(python -u train.py "${CORRUPTOR_ARGS[@]}" "${RESUME_ARGS[@]}")
-echo ">> RUN=$RUN  RESUME=$RESUME"
+CMD=(python -u train.py --model_size "$MODEL_SIZE" "${CORRUPTOR_ARGS[@]}" "${RESUME_ARGS[@]}")
+echo ">> RUN=$RUN  RESUME=$RESUME  MODEL_SIZE=$MODEL_SIZE"
 echo ">> Launching: ${CMD[*]}"
 "${CMD[@]}"
 status=$?

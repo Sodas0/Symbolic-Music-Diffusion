@@ -1,0 +1,72 @@
+{
+  "script": "mistakeSimV2.py",
+  "corruptor": "MistakeSimCorruptionV2",
+  "input_file": "/tmp/mev2_orsahm_d/corr_input.txt",
+  "output_basename": "test_100747_corrupted",
+  "seq_len": 1024,
+  "seed": null,
+  "corruption_parameters": {
+    "pitch": {
+      "substitution_prob": 0.35,
+      "jump_std": 0.25
+    },
+    "velocity": {
+      "substitution_prob": 0.25,
+      "jump_std": 0.2
+    },
+    "duration": {
+      "substitution_prob": 0.15,
+      "jump_std": 0.15
+    },
+    "time_shift": {
+      "substitution_prob": 0.2,
+      "jump_std": 0.1
+    },
+    "insertion_rate": 0.55,
+    "deletion_rate": 0.7
+  },
+  "knobs_flat": {
+    "pp": 0.35,
+    "vp": 0.25,
+    "dp": 0.15,
+    "tp": 0.2,
+    "pstd": 0.25,
+    "vstd": 0.2,
+    "dstd": 0.15,
+    "tstd": 0.1,
+    "i": 0.55,
+    "d": 0.7
+  },
+  "t_val_layout": [
+    "p_pitch",
+    "p_vel",
+    "p_dur",
+    "p_shift",
+    "std_pitch",
+    "std_vel",
+    "std_dur",
+    "std_shift",
+    "insert",
+    "delete"
+  ],
+  "t_vals": [
+    0.3499999940395355,
+    0.25,
+    0.15000000596046448,
+    0.20000000298023224,
+    0.25,
+    0.20000000298023224,
+    0.15000000596046448,
+    0.10000000149011612,
+    0.550000011920929,
+    0.699999988079071
+  ],
+  "compact_nul_render": true,
+  "outputs": {
+    "txt": "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/manual_eval/corrupted/test_100747_corrupted.txt",
+    "mid": "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/manual_eval/corrupted/test_100747_corrupted.mid",
+    "wav": "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/manual_eval/corrupted/test_100747_corrupted.wav",
+    "notes": 256,
+    "nul_notes": 103
+  }
+}

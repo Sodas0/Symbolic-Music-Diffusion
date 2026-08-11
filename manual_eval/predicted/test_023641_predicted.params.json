@@ -1,0 +1,80 @@
+{
+  "script": "mistakeSimV2Predictions.py",
+  "corruptor": "MistakeSimCorruptionV2",
+  "input_file": "/tmp/mev2_orsahm_d/pred_input.txt",
+  "output_basename": "test_023641_predicted",
+  "model": {
+    "checkpoint": "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/saved_models/tiny/MistakeSimCorruptionV2/DIT_epoch=16_val=1.2992_augs=pvt.pt",
+    "model_size": "tiny",
+    "corruptor_label": "MistakeSimCorruptionV2",
+    "seq_len": 1024
+  },
+  "steps": 2,
+  "temperature": 0.0,
+  "prediction_mask": null,
+  "prediction_mask_locked_slots": 0,
+  "corruption_parameters": {
+    "pitch": {
+      "substitution_prob": 0.0,
+      "jump_std": 0.0
+    },
+    "velocity": {
+      "substitution_prob": 0.4,
+      "jump_std": 0.3
+    },
+    "duration": {
+      "substitution_prob": 0.3,
+      "jump_std": 0.3
+    },
+    "time_shift": {
+      "substitution_prob": 0.3,
+      "jump_std": 0.4
+    },
+    "insertion_rate": 0.1,
+    "deletion_rate": 0.4
+  },
+  "knobs_flat": {
+    "pp": 0.0,
+    "vp": 0.4,
+    "dp": 0.3,
+    "tp": 0.3,
+    "pstd": 0.0,
+    "vstd": 0.3,
+    "dstd": 0.3,
+    "tstd": 0.4,
+    "i": 0.1,
+    "d": 0.4
+  },
+  "t_val_layout": [
+    "p_pitch",
+    "p_vel",
+    "p_dur",
+    "p_shift",
+    "std_pitch",
+    "std_vel",
+    "std_dur",
+    "std_shift",
+    "insert",
+    "delete"
+  ],
+  "t_vals": [
+    0.0,
+    0.4000000059604645,
+    0.30000001192092896,
+    0.30000001192092896,
+    0.0,
+    0.30000001192092896,
+    0.30000001192092896,
+    0.4000000059604645,
+    0.10000000149011612,
+    0.4000000059604645
+  ],
+  "compact_nul_render": true,
+  "outputs": {
+    "txt": "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/manual_eval/predicted/test_023641_predicted.txt",
+    "mid": "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/manual_eval/predicted/test_023641_predicted.mid",
+    "wav": "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/manual_eval/predicted/test_023641_predicted.wav",
+    "notes": 225,
+    "nul_notes": 0
+  }
+}
