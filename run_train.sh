@@ -55,9 +55,9 @@ RUN=8
 # under ./saved_models/... and set --epochs (below is the default 64) higher
 # than the checkpoint's epoch to keep training.  
 RESUME=1
-MODEL_CHECKPOINT="/nfs/guille/eecs_research/soundbendor/ianT/SymbolicMusicDiffusion/project/saved_models/tiny/MistakeSimCorruptionV2/DIT_epoch=17_val=1.2958_augs=pvt.pt" 
+MODEL_CHECKPOINT="/nfs/guille/eecs_research/soundbendor/ianT/SymbolicMusicDiffusion/project/saved_models/small/MistakeSimCorruptionV2/DIT_epoch=20_val=1.2070_augs=pvt.pt" 
 # model must always matche what it loads. Presets: micro | tiny | small | medium.
-MODEL_SIZE="tiny"
+MODEL_SIZE="small"
 
 
 RESUME_ARGS=()
