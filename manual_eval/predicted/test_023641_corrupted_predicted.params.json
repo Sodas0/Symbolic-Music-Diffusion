@@ -1,0 +1,81 @@
+{
+  "script": "mistakeSimV2Predictions.py",
+  "corruptor": "MistakeSimCorruptionV2",
+  "input_file": "/tmp/mev2_ib108d14/pred_input.txt",
+  "output_basename": "test_023641_corrupted_predicted",
+  "model": {
+    "checkpoint": "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/saved_models/tiny/MistakeSimCorruptionV2/DIT_epoch=16_val=1.2992_augs=pvt.pt",
+    "model_size": "tiny",
+    "corruptor_label": "MistakeSimCorruptionV2",
+    "seq_len": 1024
+  },
+  "refining_steps": 0,
+  "model_passes": 1,
+  "temperature": 0.0,
+  "prediction_mask": null,
+  "prediction_mask_locked_slots": 0,
+  "corruption_parameters": {
+    "pitch": {
+      "substitution_prob": 0.6,
+      "jump_std": 0.4
+    },
+    "velocity": {
+      "substitution_prob": 0.0,
+      "jump_std": 0.0
+    },
+    "duration": {
+      "substitution_prob": 0.0,
+      "jump_std": 0.0
+    },
+    "time_shift": {
+      "substitution_prob": 0.2,
+      "jump_std": 0.2
+    },
+    "insertion_rate": 0.0,
+    "deletion_rate": 0.3
+  },
+  "knobs_flat": {
+    "pp": 0.6,
+    "vp": 0.0,
+    "dp": 0.0,
+    "tp": 0.2,
+    "pstd": 0.4,
+    "vstd": 0.0,
+    "dstd": 0.0,
+    "tstd": 0.2,
+    "i": 0.0,
+    "d": 0.3
+  },
+  "t_val_layout": [
+    "p_pitch",
+    "p_vel",
+    "p_dur",
+    "p_shift",
+    "std_pitch",
+    "std_vel",
+    "std_dur",
+    "std_shift",
+    "insert",
+    "delete"
+  ],
+  "t_vals": [
+    0.6000000238418579,
+    0.0,
+    0.0,
+    0.20000000298023224,
+    0.4000000059604645,
+    0.0,
+    0.0,
+    0.20000000298023224,
+    0.0,
+    0.30000001192092896
+  ],
+  "compact_nul_render": true,
+  "outputs": {
+    "txt": "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/manual_eval/predicted/test_023641_corrupted_predicted.txt",
+    "mid": "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/manual_eval/predicted/test_023641_corrupted_predicted.mid",
+    "wav": "/run/media/ian/Work/Work/School/Research/SoundBendor/Symbolic-Music-Diffusion/manual_eval/predicted/test_023641_corrupted_predicted.wav",
+    "notes": 220,
+    "nul_notes": 0
+  }
+}
