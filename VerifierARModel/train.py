@@ -71,7 +71,7 @@ VAL_DIR   = REPO_ROOT / "data" / "textro" / "validation"
 SAVE_DIR  = THIS_DIR / "saved_models"
 
 DEFAULT_EPOCHS       = 64
-DEFAULT_BATCH_SIZE   = 128
+DEFAULT_BATCH_SIZE   = 64
 DEFAULT_LR           = 3e-4
 DEFAULT_WEIGHT_DECAY = 0.1
 DEFAULT_NUM_WORKERS  = 4
