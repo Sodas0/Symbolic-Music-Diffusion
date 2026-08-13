@@ -12,7 +12,7 @@
 #SBATCH --mail-user=tassini@oregonstate.edu
 
 
-# Batch version of run_test.sh: run the single-step denoising eval (test.py) on
+# Batch version of run_test.sh: run the single-step denoising eval (eval_scripts/test.py) on
 # SEVERAL checkpoints, one after another.
 #
 # Usage: paste the checkpoint paths into the CKPTS array below, then run:
@@ -109,7 +109,7 @@ for CKPT in "${CKPTS[@]}"; do
     echo "============================================================"
 
     # Keep going on failure so one bad model doesn't abort the whole batch.
-    if ! python -u test.py "${TEST_ARGS[@]}" "${EXTRA_ARGS[@]}"; then
+    if ! python -u eval_scripts/test.py "${TEST_ARGS[@]}" "${EXTRA_ARGS[@]}"; then
         echo ">> WARNING: test.py FAILED for $CKPT (continuing with the rest)." >&2
         FAILED+=("$CKPT")
     fi

@@ -44,7 +44,7 @@ source /nfs/guille/eecs_research/soundbendor/ianT/miniconda/bin/activate /nfs/gu
 #                 training); 0 -> pass --no_augment
 # ---------------------------------------------------------------------------
 EPOCHS=64
-BATCH_SIZE=128
+BATCH_SIZE=64
 LR=3e-4
 NUM_WORKERS=4
 USE_WANDB=1
