@@ -20,3 +20,4 @@ data/aria-midi-v1-deduped-ext.tar.gz
 /data/piano-synmist-master/
 /data/manual_review_data/
 *.wav
+.venv/
