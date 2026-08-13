@@ -12,7 +12,7 @@
 #SBATCH --mail-user=tassini@oregonstate.edu
 
 
-# Run the single-step denoising eval (test.py) on ONE checkpoint. 
+# Run the single-step denoising eval (eval_scripts/test.py) on ONE checkpoint. 
 # 
 # Usage: paste the checkpoint path into CKPT below, then run:
 #   ./run_test.sh           (locally, env already active)
@@ -87,4 +87,4 @@ echo ">> Checkpoint : $CKPT"
 echo ">> Model size : $SIZE_NOTE"
 echo ">> Corruptor  : auto-detected from '$CORRUPTOR_LABEL' by test.py"
 
-python -u test.py "${TEST_ARGS[@]}" "${EXTRA_ARGS[@]}"
+python -u eval_scripts/test.py "${TEST_ARGS[@]}" "${EXTRA_ARGS[@]}"

@@ -8,6 +8,11 @@ token attribute's numeric meaning:
   pitch / velocity  →  direct integer distance  (semitones / velocity units)
   duration / time_shift  →  distance in seconds  (via TIME_BINS lookup)
 
+Alongside reconstruction quality it reports the FALSE-POSITIVE CHANGE RATE per
+attribute -- how often the model rewrites a token the corruption left already
+correct (over-correction), the substitution-side twin of the insertion FP-NUL
+rate. Every table is printed ONCE, aggregated over all --runs runs; per-run
+numbers go to disk (and wandb) rather than to the console.
 """
 
 import argparse
@@ -15,11 +20,20 @@ import csv
 import dataclasses
 import json
 import re
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import torch
+
+# This script lives in eval_scripts/ but the model / tokenizer / corruptor
+# modules it evaluates live in the repo root, so the root goes on sys.path
+# before they are imported. Data and output defaults below are anchored to the
+# same root, so the script behaves identically from any working directory.
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 import model as model_lib
 import tokenizer
@@ -253,8 +267,20 @@ def evaluate(
         by_t       -  list of dicts (one per t-bin) with mean_dist and n
 
     Metrics are computed separately for:
-        'all'      -  every real (non-PAD) token
-        'changed'  -  only positions the corruptor actually modified
+        'all'        -  every real (non-PAD) token
+        'changed'    -  only positions the corruptor actually modified
+        'unchanged'  -  only positions the corruptor left ALREADY CORRECT
+                        (corrupted input == target). Here 1 - accuracy is the
+                        FALSE-POSITIVE CHANGE RATE: the fraction of correct
+                        tokens the model rewrote anyway (over-correction /
+                        collateral damage), stored as 'fp_rate' at every level
+                        (headline, by_t and the V2 prob×std grid). mean_dist on
+                        this subset is the magnitude of that damage (0 at every
+                        token left untouched). This is the substitution-side
+                        analogue of the insertion FP-NUL rate below.
+                        CAVEAT (MaskingCorruption): every unchanged position is
+                        an unmasked, architecturally forced copy, so its
+                        fp_rate is 0 by construction and carries no signal.
 
     Note on masking corruption: the batch's prediction_mask is forwarded to the
     model, so unmasked positions are copied through (matching both training and
@@ -352,10 +378,10 @@ def evaluate(
         return {'sum_dist': 0.0, 'n_dist': 0, 'sum_exact': 0, 'n': 0}
 
     # accumulators keyed by (subset, cat_id)
-    # subset ∈ {'all', 'changed'}
+    # subset ∈ {'all', 'changed', 'unchanged'}
     acc = {
         subset: {cat_id: _empty_acc() for cat_id in _ATTR}
-        for subset in ('all', 'changed')
+        for subset in ('all', 'changed', 'unchanged')
     }
     # Parallel accumulator scoring the CORRUPTED INPUT against the truth over
     # the identical positions -- the "before" baseline the model improves on.
@@ -430,7 +456,7 @@ def evaluate(
     acc_ps = ({subset: {cat_id: [[_empty_cell() for _ in range(n_tbins)]
                                  for _ in range(n_tbins)]
                         for cat_id in _ATTR}
-               for subset in ('all', 'changed')}
+               for subset in ('all', 'changed', 'unchanged')}
               if is_mistake_sim_v2 else None)
     # Corrupted-input twin of the grid ('all' positions only, same as acc_corr):
     # lets the CORRUPTED and CHANGE (model - corrupted) sections render the same
@@ -505,7 +531,14 @@ def evaluate(
             all_mask = attn_mask & pred_mask.bool()
         else:
             all_mask = attn_mask
-        subsets = {'all': all_mask, 'changed': changed}
+        # 'unchanged' = the complement of 'changed' inside 'all': positions the
+        # corruptor left ALREADY CORRECT. The model should copy these through,
+        # so 1 - accuracy here is the false-positive change rate. It is carved
+        # out of all_mask (not attn_mask) so the abstention positions dropped
+        # from 'all' stay dropped -- those are forced copies with no ground
+        # truth and would otherwise dilute the rate with guaranteed non-changes.
+        unchanged = all_mask & (corrupt_ids == x0)
+        subsets = {'all': all_mask, 'changed': changed, 'unchanged': unchanged}
 
         # positions excluded from the per-attribute substitution metrics
         # (scored by the ins/del metrics instead): every slot of an inserted
@@ -530,7 +563,10 @@ def evaluate(
                 # positions stay IN the matrix (its NUL row/col is the point);
                 # only the scalar metrics below exclude them.
                 pos_cat = base_mask & (categories == cat_id)
-                if pos_cat.any():
+                # ('unchanged' has no confusion matrix: its corrupted twin is
+                # the diagonal by definition, and its model matrix is the 'all'
+                # matrix minus 'changed'.)
+                if pos_cat.any() and subset in conf_matrices:
                     true_off = _conf_offsets(x0[pos_cat],    cat_id).cpu().numpy()
                     pred_off = _conf_offsets(preds[pos_cat], cat_id).cpu().numpy()
                     np.add.at(conf_matrices[subset][cat_id], (true_off, pred_off), 1)
@@ -773,9 +809,24 @@ def evaluate(
                 grid.append(row)
             return grid
         for cat_id, (attr_name, _) in _ATTR.items():
-            for subset in ('all', 'changed'):
+            for subset in ('all', 'changed', 'unchanged'):
                 results[subset][attr_name]['by_prob_std'] = _grid_from(acc_ps[subset][cat_id])
             results['all_corrupted'][attr_name]['by_prob_std'] = _grid_from(acc_ps_corr[cat_id])
+
+    # False-positive change rate. On the 'unchanged' subset the corrupted input
+    # already equals the target, so exact accuracy is the "left it alone" rate
+    # and 1 - accuracy is the fraction of already-correct tokens the model
+    # rewrote. Materialize it as its own field at every level (headline, by_t,
+    # and -- for V2 -- each prob×std cell) so the report, the CSVs and wandb all
+    # read the same number instead of each re-deriving it. n == 0 keeps NaN.
+    for _, (attr_name, _) in _ATTR.items():
+        u = results['unchanged'][attr_name]
+        u['fp_rate'] = 1.0 - u['accuracy']
+        for bt in u['by_t']:
+            bt['fp_rate'] = 1.0 - bt['accuracy']
+        for row in u.get('by_prob_std', []):
+            for cell in row:
+                cell['fp_rate'] = 1.0 - cell['accuracy']
 
     if is_mistake_sim:
         n_ins, n_del = sum(md['ins_n']), sum(md['del_n'])
@@ -972,6 +1023,38 @@ def _print_prob_std_grid_change(all_results, attr_name):
                 md = float(np.nanmean(d_imp))
                 ac = float(np.nanmean(a_imp)) * 100
                 cells.append(f"{md:+.3g}/{ac:+.0f}%".rjust(COL_W))
+        print("    " + f"p[{plo:.2f},{phi:.2f})".ljust(LABEL_W) + "".join(cells))
+
+
+def _print_prob_std_grid_fp(all_results, attr_name):
+    """V2 false-positive grid: per (prob row, std col) cell, the rate at which
+    the model rewrote tokens the corruptor had left already correct, alongside
+    the mean distance of that damage. Across-run mean (a single-run list shows
+    that run's own value), mirroring _print_prob_std_grid. Note the binning is
+    still by the sequence's corruption knobs -- a cell says "when this attribute
+    was corrupted THIS hard, this is how much collateral damage the model did to
+    the parts of it that were still correct"."""
+    grids = [r['unchanged'][attr_name]['by_prob_std'] for r in all_results]
+    n_p, n_s = len(grids[0]), len(grids[0][0])
+    LABEL_W, COL_W = 16, 15
+    print(f"    By prob (rows) × std (cols)   cell = fp% / mean_dist   (lower = less over-correction)")
+    header = " " * LABEL_W + "".join(
+        f"std[{_T_EDGES[si]:.2f},{min(_T_EDGES[si + 1], 1.0):.2f})".rjust(COL_W)
+        for si in range(n_s))
+    print("    " + header)
+    for pi in range(n_p):
+        plo, phi = _T_EDGES[pi], min(_T_EDGES[pi + 1], 1.0)
+        cells = []
+        for si in range(n_s):
+            ntot = sum(g[pi][si]['n'] for g in grids)
+            fps  = np.array([g[pi][si]['fp_rate']  for g in grids], dtype=float)
+            dsts = np.array([g[pi][si]['mean_dist'] for g in grids], dtype=float)
+            if ntot == 0 or np.all(np.isnan(fps)):
+                cells.append("-".rjust(COL_W))
+            else:
+                fp = float(np.nanmean(fps)) * 100
+                md = float(np.nanmean(dsts))
+                cells.append(f"{fp:.2f}%/{md:.3g}".rjust(COL_W))
         print("    " + f"p[{plo:.2f},{phi:.2f})".ljust(LABEL_W) + "".join(cells))
 
 
@@ -1287,6 +1370,88 @@ def print_improvement(all_results, label='') -> None:
     print(f"\n{'=' * 64}\n")
 
 
+def print_false_positive(all_results, label='') -> None:
+    """FALSE-POSITIVE CHANGE RATE section (over-correction / collateral damage)
+    for one run (list length 1) or an aggregate over runs (length N: mean ± std).
+
+    Scored on the 'unchanged' subset -- the tokens the corruptor left ALREADY
+    CORRECT (corrupted input == target). The model should copy those through, so
+
+        fp change rate = fraction of already-correct tokens it rewrote anyway
+
+    is the collateral damage the headline Δ metrics net away invisibly: a model
+    can post a good Δ while quietly wrecking notes that needed no repair. Mean
+    distance is the SIZE of that damage: every already-correct token whose
+    prediction is not <NUL> contributes, and the untouched ones contribute 0
+    (same NUL handling as the reconstruction section, whose mean distance it is
+    directly comparable with -- same positions' units, disjoint subset).
+
+    Broken down by corruption level exactly like the reconstruction section: the
+    prob×std grid for V2, the 1D by-t table otherwise. The insertion/deletion
+    analogue (FP-NUL: real, kept notes the model wrongly flagged <NUL>) already
+    exists in the ins/del metrics and is restated here so all of the model's
+    false-positive behavior reads in one place.
+
+    Note for MaskingCorruption: unchanged positions there are unmasked, forced
+    copies, so the rate is 0 by construction."""
+    n = len(all_results)
+    header = f"  FALSE-POSITIVE CHANGE RATE{f'  [{label}]' if label else ''}"
+    print(f"\n{'=' * 64}")
+    print(header)
+    print(f"  how often the model REWRITES a token the corruption left already correct")
+    print(f"{'=' * 64}  —  ALREADY-CORRECT tokens")
+    for cat_id, (attr_name, units) in _ATTR.items():
+        u     = [r['unchanged'][attr_name] for r in all_results]
+        n_tok = sum(x['n_tokens'] for x in u)
+        fps   = [x['fp_rate']   for x in u]
+        dists = [x['mean_dist'] for x in u]
+        print(f"\n  {attr_name.upper()}")
+        print(f"    Already-correct  : {n_tok:>12,}  tokens")
+        print(f"    FP change rate   : {_ms(fps, prec=2, scale=100)}%")
+        print(f"    Mean distance    : {_ms(dists)}  {units}  (damage size; 0 = left untouched)")
+        if all('by_prob_std' in x for x in u):
+            _print_prob_std_grid_fp(all_results, attr_name)
+            continue
+        print(f"    By corruption level (t):")
+        for bt in _aggregate_by_t(all_results, lambda r, a=attr_name: r['unchanged'][a]['by_t']):
+            lo, hi = bt['t_range']
+            if bt['n'] == 0:
+                continue
+            print(f"      t=[{lo:.2f},{min(hi,1.0):.2f})  "
+                  f"fp={_pm(bt['fp_rate_mean']*100, bt['fp_rate_std']*100, n, prec=2)}%  "
+                  f"mean_dist={_pm(bt['mean_dist_mean'], bt['mean_dist_std'], n)}  n={bt['n']:,}")
+
+    if all('ins_del' in r for r in all_results):
+        # The ins/del-side false positive: a real note, shown to the model as
+        # genuine (not inserted, not deleted), that it nonetheless flagged <NUL>
+        # -- i.e. a hallucinated deletion. Same accounting as in the ins/del
+        # section; repeated here so every false-positive rate reads together.
+        fp_rate = [r['ins_del']['insertion']['fp_nul_rate']    for r in all_results]
+        n_kept  = sum(r['ins_del']['insertion']['n_real_kept'] for r in all_results)
+        print(f"\n{'=' * 64}  —  INSERTIONS / DELETIONS")
+        print(f"\n  FP-NUL (real kept notes the model wrongly flagged <NUL>)")
+        print(f"    Real kept notes  : {n_kept:>12,}")
+        print(f"    FP-NUL rate      : {_ms(fp_rate, prec=2, scale=100)}%")
+        print(f"    By insertion-rate (t):")
+        # The bin denominator here is fp_n (real kept notes), NOT the by_t 'n'
+        # (inserted notes): a bin with an insertion rate near 0 holds no
+        # insertions but plenty of real kept notes -- and that is exactly the
+        # bin where a false alarm is most damning -- so skipping on 'n' would
+        # hide it. fp_n is summed across runs directly; _aggregate_by_t only
+        # exposes per-run means/stds.
+        ins_bins = [r['ins_del']['insertion']['by_t'] for r in all_results]
+        for bi, bt in enumerate(_aggregate_by_t(all_results,
+                                                lambda r: r['ins_del']['insertion']['by_t'])):
+            lo, hi = bt['t_range']
+            fp_tot = sum(b[bi]['fp_n'] for b in ins_bins)
+            if fp_tot == 0:
+                continue
+            print(f"      t=[{lo:.2f},{min(hi,1.0):.2f})  "
+                  f"fp_nul={_pm(bt['fp_nul_rate_mean']*100, bt['fp_nul_rate_std']*100, n, prec=2)}%  "
+                  f"n={fp_tot:,}")
+    print(f"\n{'=' * 64}\n")
+
+
 # ---------------------------------------------------------------------------
 # Saving
 # ---------------------------------------------------------------------------
@@ -1309,6 +1474,9 @@ def save_results(results: dict, output_dir: Path) -> None:
         results.json               — full nested metrics dict (incl. ins_del)
         summary.csv                — flat table (one row per subset × attribute)
         by_t_summary.csv           — same metrics broken down by t-band
+        false_positive_summary.csv — false-positive change rate (already-correct
+                                     tokens the model rewrote), headline + by-t
+                                     (+ the prob×std grid for V2)
         ins_del_summary.csv        — insertion/deletion/timing metrics (mistake-sim only)
 
     Confusion matrices are NOT saved per run anymore -- a single run-averaged
@@ -1320,7 +1488,8 @@ def save_results(results: dict, output_dir: Path) -> None:
         json.dump(_nan_to_none(results), f, indent=2)
 
     # subsets present in this result dict (predicted + corrupted-input twins)
-    subsets = [s for s in ('all', 'changed', 'all_corrupted', 'changed_corrupted')
+    subsets = [s for s in ('all', 'changed', 'unchanged',
+                           'all_corrupted', 'changed_corrupted')
                if s in results]
 
     with open(output_dir / 'summary.csv', 'w', newline='') as f:
@@ -1342,13 +1511,43 @@ def save_results(results: dict, output_dir: Path) -> None:
                     writer.writerow([subset, attr_name, lo, hi,
                                      bt['mean_dist'], bt['accuracy'], bt['n']])
 
-    # V2 only: the 2D prob×std grid (predicted 'all'/'changed' + corrupted 'all_corrupted').
+    # False-positive change rate (the 'unchanged' subset: already-correct tokens
+    # the model rewrote). Written as its own file, with fp_rate materialized,
+    # rather than as extra columns on summary.csv/by_t_summary.csv -- those
+    # schemas stay as they were.
+    with open(output_dir / 'false_positive_summary.csv', 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['attribute', 'breakdown', 'p_lo', 'p_hi', 's_lo', 's_hi',
+                         'fp_rate', 'mean_dist', 'n'])
+        for _, (attr_name, _) in _ATTR.items():
+            u = results['unchanged'][attr_name]
+            writer.writerow([attr_name, 'total', '', '', '', '',
+                             u['fp_rate'], u['mean_dist'], u['n_tokens']])
+            for bt in u['by_t']:
+                lo, hi = bt['t_range']
+                writer.writerow([attr_name, 't', lo, hi, '', '',
+                                 bt['fp_rate'], bt['mean_dist'], bt['n']])
+            for row in u.get('by_prob_std', []):
+                for cell in row:
+                    writer.writerow([attr_name, 'prob_std', *cell['p_range'], *cell['s_range'],
+                                     cell['fp_rate'], cell['mean_dist'], cell['n']])
+        if 'ins_del' in results:
+            ins = results['ins_del']['insertion']
+            writer.writerow(['ins_del_nul', 'total', '', '', '', '',
+                             ins['fp_nul_rate'], '', ins['n_real_kept']])
+            for bt in ins['by_t']:
+                lo, hi = bt['t_range']
+                writer.writerow(['ins_del_nul', 't', lo, hi, '', '',
+                                 bt['fp_nul_rate'], '', bt['fp_n']])
+
+    # V2 only: the 2D prob×std grid (predicted 'all'/'changed'/'unchanged' +
+    # corrupted 'all_corrupted').
     if 'by_prob_std' in results.get('all', {}).get('pitch', {}):
         with open(output_dir / 'by_prob_std_summary.csv', 'w', newline='') as f:
             writer = csv.writer(f)
             writer.writerow(['subset', 'attribute', 'p_lo', 'p_hi', 's_lo', 's_hi',
                              'mean_dist', 'accuracy', 'n'])
-            for subset in ('all', 'changed', 'all_corrupted'):
+            for subset in ('all', 'changed', 'unchanged', 'all_corrupted'):
                 for _, (attr_name, _) in _ATTR.items():
                     for row in results[subset][attr_name]['by_prob_std']:
                         for cell in row:
@@ -1521,7 +1720,8 @@ def save_aggregate(all_results: list, output_dir: Path) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # predicted + corrupted-input subsets, whichever are present
-    agg_subsets = [s for s in ('all', 'changed', 'all_corrupted', 'changed_corrupted')
+    agg_subsets = [s for s in ('all', 'changed', 'unchanged',
+                               'all_corrupted', 'changed_corrupted')
                    if s in all_results[0]]
     with open(output_dir / 'aggregate_summary.csv', 'w', newline='') as f:
         writer = csv.writer(f)
@@ -1555,7 +1755,7 @@ def save_aggregate(all_results: list, output_dir: Path) -> None:
 
     # by corruption level t, per subset -- predicted all/changed plus the
     # corrupted-input 'all' baseline (same by_t structure).
-    byt_subsets = ['all', 'changed'] + (['all_corrupted'] if 'all_corrupted' in all_results[0] else [])
+    byt_subsets = ['all', 'changed', 'unchanged'] + (['all_corrupted'] if 'all_corrupted' in all_results[0] else [])
     with open(output_dir / 'aggregate_by_t_summary.csv', 'w', newline='') as f:
         writer = csv.writer(f)
         writer.writerow(['subset', 'attribute', 't_lo', 't_hi',
@@ -1570,6 +1770,58 @@ def save_aggregate(all_results: list, output_dir: Path) -> None:
                                      bt['mean_dist_mean'], bt['mean_dist_std'],
                                      bt['accuracy_mean'],  bt['accuracy_std'], bt['n']])
 
+    # False-positive change rate across runs: headline + by-t (+ the prob×std
+    # grid for V2), with the ins/del FP-NUL rate appended under the pseudo
+    # attribute 'ins_del_nul' -- the same layout as the per-run
+    # false_positive_summary.csv, one mean/std pair per cell.
+    with open(output_dir / 'aggregate_false_positive.csv', 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['attribute', 'breakdown', 'p_lo', 'p_hi', 's_lo', 's_hi',
+                         'fp_rate_mean', 'fp_rate_std',
+                         'mean_dist_mean', 'mean_dist_std', 'n_total'])
+        for _, (attr_name, _) in _ATTR.items():
+            u = [r['unchanged'][attr_name] for r in all_results]
+            fps   = [x['fp_rate']   for x in u]
+            dists = [x['mean_dist'] for x in u]
+            writer.writerow([attr_name, 'total', '', '', '', '',
+                             np.mean(fps), np.std(fps),
+                             np.mean(dists), np.std(dists),
+                             sum(x['n_tokens'] for x in u)])
+            for bt in _aggregate_by_t(all_results,
+                                      lambda r, a=attr_name: r['unchanged'][a]['by_t']):
+                lo, hi = bt['t_range']
+                writer.writerow([attr_name, 't', lo, hi, '', '',
+                                 bt['fp_rate_mean'], bt['fp_rate_std'],
+                                 bt['mean_dist_mean'], bt['mean_dist_std'], bt['n']])
+            if 'by_prob_std' not in u[0]:
+                continue
+            grids = [x['by_prob_std'] for x in u]
+            for pi in range(len(grids[0])):
+                for si in range(len(grids[0][0])):
+                    cells = [g[pi][si] for g in grids]
+                    fp = np.array([c['fp_rate']   for c in cells], dtype=float)
+                    dd = np.array([c['mean_dist'] for c in cells], dtype=float)
+                    allnan = np.all(np.isnan(fp))
+                    writer.writerow([attr_name, 'prob_std',
+                                     *cells[0]['p_range'], *cells[0]['s_range'],
+                                     float('nan') if allnan else float(np.nanmean(fp)),
+                                     float('nan') if allnan else float(np.nanstd(fp)),
+                                     float('nan') if np.all(np.isnan(dd)) else float(np.nanmean(dd)),
+                                     float('nan') if np.all(np.isnan(dd)) else float(np.nanstd(dd)),
+                                     sum(c['n'] for c in cells)])
+        if all('ins_del' in r for r in all_results):
+            fp_rate = [r['ins_del']['insertion']['fp_nul_rate'] for r in all_results]
+            writer.writerow(['ins_del_nul', 'total', '', '', '', '',
+                             np.mean(fp_rate), np.std(fp_rate), '', '',
+                             sum(r['ins_del']['insertion']['n_real_kept'] for r in all_results)])
+            ins_bins = [r['ins_del']['insertion']['by_t'] for r in all_results]
+            for bi, bt in enumerate(_aggregate_by_t(
+                    all_results, lambda r: r['ins_del']['insertion']['by_t'])):
+                lo, hi = bt['t_range']
+                writer.writerow(['ins_del_nul', 't', lo, hi, '', '',
+                                 bt['fp_nul_rate_mean'], bt['fp_nul_rate_std'], '', '',
+                                 sum(b[bi]['fp_n'] for b in ins_bins)])
+
     # V2 only: aggregate (mean±std across runs) of the 2D prob×std grid.
     if 'by_prob_std' in all_results[0].get('all', {}).get('pitch', {}):
         with open(output_dir / 'aggregate_by_prob_std.csv', 'w', newline='') as f:
@@ -1577,7 +1829,7 @@ def save_aggregate(all_results: list, output_dir: Path) -> None:
             writer.writerow(['subset', 'attribute', 'p_lo', 'p_hi', 's_lo', 's_hi',
                              'mean_dist_mean', 'mean_dist_std',
                              'accuracy_mean', 'accuracy_std', 'n_total'])
-            for subset in ('all', 'changed', 'all_corrupted'):
+            for subset in ('all', 'changed', 'unchanged', 'all_corrupted'):
                 for _, (attr_name, _) in _ATTR.items():
                     grids = [r[subset][attr_name]['by_prob_std'] for r in all_results]
                     n_p, n_s = len(grids[0]), len(grids[0][0])
@@ -1753,8 +2005,9 @@ def main() -> None:
         help='DIT preset size - must match the checkpoint (default: tiny)',
     )
     parser.add_argument(
-        '--test_dir', type=str, default="./data/aria-packed/test.npy",
-        help='Directory of test .txt token files (default: ./data/aria-packed/train.npy)',
+        '--test_dir', type=str, default=str(_REPO_ROOT / 'data' / 'aria-packed' / 'test.npy'),
+        help='Packed .npy test set, or a directory of .txt token files '
+             '(default: <repo>/data/aria-packed/test.npy)',
     )
     parser.add_argument('--batch_size',  type=int, default=32)
     parser.add_argument('--num_workers', type=int, default=2)
@@ -1807,7 +2060,7 @@ def main() -> None:
     parser.add_argument(
         '--output_dir', type=str, default=None,
         help='Directory to save results (JSON, CSV, confusion matrices). '
-             'Defaults to ./eval_results/<checkpoint_stem>/.',
+             'Defaults to <repo>/eval_results/<checkpoint_stem>/.',
     )
     args = parser.parse_args()
 
@@ -1919,7 +2172,8 @@ def main() -> None:
     dit.load_state_dict(torch.load(args.checkpoint, map_location=device))
     dit = dit.to(device)
     ckpt_stem   = Path(args.checkpoint).stem
-    output_root = Path(args.output_dir) if args.output_dir else Path('eval_results') / ckpt_stem
+    output_root = (Path(args.output_dir) if args.output_dir
+                   else _REPO_ROOT / 'eval_results' / ckpt_stem)
     print(f">> Loaded: {args.checkpoint}")
     print(f">> Test dir: {args.test_dir}")
     print(f">> Runs: {args.runs}  |  Seed: {'random each run' if args.seed is None else f'{args.seed}+i'}")
@@ -1950,13 +2204,9 @@ def main() -> None:
         )
         all_results.append(results)
         all_conf_matrices.append(conf_matrices)
-        # per-run output: same master functions as the aggregate, given a
-        # single-run list (so they print plain values, not mean ± std).
-        run_tag = f"run {i + 1}/{args.runs}"
-        print_reconstruction([results], run_tag)
-        print_corrupted([results], run_tag)
-        print_improvement([results], run_tag)
-
+        # No per-run report: every run's numbers are saved to disk (and logged to
+        # wandb) below, and the tables are printed ONCE at the end over all runs,
+        # so the console holds a single aggregate report instead of one per run.
         run_dir = output_root / f'run_{i + 1}' if args.runs > 1 else output_root
         save_results(results, run_dir)
 
@@ -1967,6 +2217,10 @@ def main() -> None:
                     s = results[subset][attr_name]
                     flat[f"runs/{subset}/{attr_name}/mean_dist"] = s['mean_dist']
                     flat[f"runs/{subset}/{attr_name}/accuracy"]  = s['accuracy']
+            for attr_name in ('pitch', 'velocity', 'duration', 'time_shift'):
+                u = results['unchanged'][attr_name]
+                flat[f"runs/false_positive/{attr_name}/fp_rate"]   = u['fp_rate']
+                flat[f"runs/false_positive/{attr_name}/mean_dist"] = u['mean_dist']
             if 'ins_del' in results:
                 ins, dele, tim = (results['ins_del'][k] for k in ('insertion', 'deletion', 'timing'))
                 flat["runs/ins_del/insertion/accuracy"]      = ins['accuracy']
@@ -1985,13 +2239,15 @@ def main() -> None:
     avg_conf = average_conf_matrices(all_conf_matrices)
     save_confusion_average(avg_conf, output_root / 'confusion_avg', len(all_conf_matrices))
 
+    # The one and only report: the master print functions given the FULL run
+    # list, so every table is the mean ± std across runs (a single run prints
+    # plain values). Nothing is printed per run -- see the loop above.
+    agg_tag = f"aggregate of {args.runs} runs" if args.runs > 1 else "1 run"
+    print_reconstruction(all_results, agg_tag)
+    print_corrupted(all_results, agg_tag)
+    print_improvement(all_results, agg_tag)
+    print_false_positive(all_results, agg_tag)
     if args.runs > 1:
-        # aggregate output: the same master functions given the full run list,
-        # so they print mean ± std across runs.
-        agg_tag = f"aggregate of {args.runs} runs"
-        print_reconstruction(all_results, agg_tag)
-        print_corrupted(all_results, agg_tag)
-        print_improvement(all_results, agg_tag)
         save_aggregate(all_results, output_root / 'aggregate')
 
     if log:
@@ -2025,8 +2281,17 @@ def main() -> None:
                 agg[f"agg/improvement/all/{attr_name}/dist_std"]      = float(np.std(d_imp))
                 agg[f"agg/improvement/all/{attr_name}/accuracy_mean"] = float(np.mean(a_imp))
                 agg[f"agg/improvement/all/{attr_name}/accuracy_std"]  = float(np.std(a_imp))
+            # false-positive change rate: already-correct tokens the model rewrote
+            for attr_name in ('pitch', 'velocity', 'duration', 'time_shift'):
+                fps   = [r['unchanged'][attr_name]['fp_rate']   for r in all_results]
+                dists = [r['unchanged'][attr_name]['mean_dist'] for r in all_results]
+                agg[f"agg/false_positive/{attr_name}/fp_rate_mean"]   = float(np.mean(fps))
+                agg[f"agg/false_positive/{attr_name}/fp_rate_std"]    = float(np.std(fps))
+                agg[f"agg/false_positive/{attr_name}/mean_dist_mean"] = float(np.mean(dists))
+                agg[f"agg/false_positive/{attr_name}/mean_dist_std"]  = float(np.std(dists))
             if all('ins_del' in r for r in all_results):
-                for group, key in (('insertion', 'accuracy'), ('deletion', 'accuracy'),
+                for group, key in (('insertion', 'accuracy'), ('insertion', 'fp_nul_rate'),
+                                   ('deletion', 'accuracy'),
                                    ('deletion', 'mean_dist'), ('deletion', 'wrongly_nul_rate'),
                                    ('deletion', 'restored_rate'), ('deletion', 'real_del_nul_rate'),
                                    ('timing', 'net_sec_per_seq')):

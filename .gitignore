@@ -21,3 +21,5 @@ data/aria-midi-v1-deduped-ext.tar.gz
 /data/manual_review_data/
 *.wav
 .venv/
+# vendored MGEval clone (install_musicality_deps.sh recreates it)
+third_party/
