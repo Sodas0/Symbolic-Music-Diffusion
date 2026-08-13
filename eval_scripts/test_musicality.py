@@ -32,7 +32,7 @@ the four substitution kernels (MistakeSimCorruptionV2's two decoupled knobs; a
 and deletion rates. Cross-type grids (e.g. Average IOI vs the PITCH knobs) are
 sanity checks -- pitch corruption cannot move timing, so those should read flat.
 
-Requires muspy, rapidfuzz and a vendored MGEval: run ./install_musicality_deps.sh
+Requires muspy, rapidfuzz and a vendored MGEval: run ./install_dependencies.sh
 first.
 
 Usage mirrors test.py:
@@ -83,11 +83,11 @@ _T_EDGES = test_lib._T_EDGES   # same corruption-level bins as test.py
 # ---------------------------------------------------------------------------
 
 # The vendored MGEval clone lives at the REPO ROOT (third_party/mgeval), not
-# next to this script -- install_musicality_deps.sh puts it there.
+# next to this script -- install_dependencies.sh puts it there.
 _MGEVAL_DIR = _REPO_ROOT / 'third_party' / 'mgeval'
 
 _INSTALL_HINT = (
-    "Run ./install_musicality_deps.sh (in the repo root) first: it installs "
+    "Run ./install_dependencies.sh (in the repo root) first: it installs "
     "muspy + rapidfuzz and vendors MGEval into third_party/mgeval."
 )
 
@@ -160,8 +160,22 @@ _TPQ           = 24
 _TICKS_PER_SEC = _TPQ / 0.5
 _MEASURE_RES   = 4 * _TPQ          # one 4/4 measure
 
-# major-scale pitch-class mask, used only to pick the root the MusPy
+# Major-scale pitch-class mask, used only to pick the root the MusPy
 # pitch-in-scale rate is then measured against (see _fit_root).
+#
+# Why only major is defined: the 12 major masks already enumerate EVERY scale
+# MusPy knows. Its 'minor' is the NATURAL minor, and _get_scale(r, 'minor') ==
+# _get_scale((r + 3) % 12, 'major') for all r -- C natural minor and Eb major
+# are the same pitch-class set -- so searching both modes would relabel each
+# result without changing the score (checked: max over major roots equals
+# muspy.scale_consistency exactly on real data). The harmonic / melodic minor's
+# raised 6th/7th ARE different sets and are not covered, but MusPy has no mask
+# for them either, so this matches its definition rather than diverging from it.
+#
+# Caveat: the fitted root is the set's MAJOR name -- a piece in A minor fits
+# root 0 (C), not 9 (A). Harmless here, since the root exists only to score all
+# three versions against the SAME set, but this is not a key detector: relative
+# major and minor cannot be told apart from pitch-class content alone.
 _MAJOR = np.array([1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1], dtype=bool)
 
 

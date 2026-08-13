@@ -55,7 +55,7 @@ donated to the previous note) -- the AR verifier never saw a <NUL> token, so
 scoring it unrealized would measure "contains a marker" instead of "sounds
 implausible".
 
-Requires the musicality backends: run ./install_musicality_deps.sh first.
+Requires the musicality backends: run ./install_dependencies.sh first.
 
     python test_distribution.py --verifier VerifierARModel/saved_models/<ARLM>.pt \
         --reference_dir data/aria-packed/test.npy \

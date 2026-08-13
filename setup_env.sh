@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Create the "sym_music_dif" conda environment with everything needed to run
-# the top-level .py files and data/*.py files of this repo.
+# Create the "sym_music_dif" conda environment, then install every dependency
+# into it by delegating to install_dependencies.sh.
 #
 # Usage:
-#   bash setup_env.sh
+#   bash setup_env.sh                       # create the env + install everything
+#   bash setup_env.sh --skip-flash-attn     # extra args pass through to
+#                                           # install_dependencies.sh
 #
 # Requires a working conda (Miniconda or Anaconda) installation already on PATH.
+# If the environment already exists, run install_dependencies.sh directly
+# instead -- this script only adds the env creation on top of it.
 
 set -euo pipefail
 
@@ -43,34 +47,16 @@ echo ">> Active env: $(conda info --envs | grep '*' || true)"
 echo ">> Python:     $(python --version)"
 
 # ---------------------------------------------------------------------------
-# 3. PyTorch (CUDA 12.1 build)
+# 3. Everything else -- PyTorch, requirements.txt, flash_attn and the vendored
+#    MGEval -- comes from install_dependencies.sh, so the dependency list lives
+#    in exactly one place. It installs into the environment activated above and
+#    verifies every import at the end.
 # ---------------------------------------------------------------------------
-echo ">> Installing PyTorch (CUDA 12.1 build)..."
-conda install -y -n "${ENV_NAME}" \
-    -c pytorch -c nvidia \
-    pytorch pytorch-cuda=12.1
+echo ">> Installing dependencies via install_dependencies.sh..."
+bash "${REPO_DIR}/install_dependencies.sh" "$@"
 
 # ---------------------------------------------------------------------------
-# 4. Remaining Python deps via pip
-# ---------------------------------------------------------------------------
-echo ">> Installing pip dependencies from ${REQ_FILE}..."
-python -m pip install --upgrade pip wheel setuptools
-python -m pip install -r "${REQ_FILE}"
-
-# ---------------------------------------------------------------------------
-# 5. flash_attn (optional, build can take a while; needs CUDA toolkit + nvcc)
-# ---------------------------------------------------------------------------
-echo ">> Attempting to install flash_attn (this may take several minutes)..."
-echo "   If this step fails, the repo still runs - model.py has an SDPA fallback."
-# packaging is a documented build-time requirement for flash_attn.
-python -m pip install --upgrade packaging ninja
-if ! python -m pip install flash-attn --no-build-isolation; then
-    echo "!! flash_attn install failed. Continuing without it."
-    echo "   model.py auto-detects this and falls back to torch SDPA."
-fi
-
-# ---------------------------------------------------------------------------
-# 6. Done
+# 4. Done
 # ---------------------------------------------------------------------------
 echo ""
 echo "Setup complete."

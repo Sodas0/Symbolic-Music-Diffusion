@@ -41,7 +41,7 @@
 # A failing script does NOT stop the rest: every script runs, and the summary at
 # the end reports which passed. The exit status is non-zero if any failed.
 #
-# PREREQUISITE: ./install_musicality_deps.sh must have been run in this
+# PREREQUISITE: ./install_dependencies.sh must have been run in this
 # environment (scripts 2 and 3 need muspy / rapidfuzz / the vendored MGEval).
 
 # ----------------------------------------------------------------------------
@@ -136,7 +136,7 @@ fi
 # --- Fail fast if the musicality backends are missing (scripts 2 and 3) ---
 if ! python -c "import muspy, rapidfuzz" 2>/dev/null || [ ! -d "third_party/mgeval" ]; then
     echo "ERROR: the musicality backends are not installed in this environment." >&2
-    echo "       Run ./install_musicality_deps.sh first (muspy + rapidfuzz + vendored MGEval)." >&2
+    echo "       Run ./install_dependencies.sh first (muspy + rapidfuzz + vendored MGEval)." >&2
     exit 1
 fi
 

@@ -16,12 +16,15 @@ einops
 librosa
 pretty_midi
 
-# --- musical-feature eval (test_musicality.py) ------------------------------
+# --- musical-feature eval (eval_scripts/test_musicality.py) -----------------
 # MGEval is NOT here: it is not on PyPI and its repo has no setup.py, so
-# install_musicality_deps.sh vendors it into third_party/mgeval. Run that
-# script instead of installing these two by hand.
+# install_dependencies.sh vendors it into third_party/mgeval. Run that script
+# rather than installing this file by hand.
 muspy
 rapidfuzz
+
+# --- experiment logging (on by default in train.py and every eval script) ---
+wandb
 
 # --- utilities --------------------------------------------------------------
 tqdm
